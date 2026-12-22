@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from telethon import functions, types, utils
-from telethon.errors import FloodWaitError
+from telethon.errors import ChannelPrivateError, FloodWaitError
 
 import monitor
 from monitor import ChatMonitor, parse_chat_refs
@@ -30,6 +30,13 @@ class FakeClient:
         self.invites = {}
         self.calls = []
         self.fail = {}
+        self.dialogs = []
+        self.full = {}
+        self.replies = {}
+
+    async def iter_dialogs(self):
+        for entity in self.dialogs:
+            yield SimpleNamespace(entity=entity)
 
     async def get_entity(self, value):
         self.calls.append(("entity", value))
@@ -43,15 +50,18 @@ class FakeClient:
     async def __call__(self, request):
         if isinstance(request, functions.messages.CheckChatInviteRequest):
             return self.invites[request.hash]
+        if isinstance(request, functions.channels.GetFullChannelRequest):
+            return self.full[request.channel.id]
         raise AssertionError(request)
 
-    async def get_messages(self, entity, limit=None, min_id=0, reverse=False):
+    async def get_messages(self, entity, limit=None, min_id=0, reverse=False, reply_to=None):
         key = utils.get_peer_id(entity)
-        self.calls.append(("history", key, min_id))
+        self.calls.append(("replies" if reply_to else "history", key, min_id))
         error = self.fail.pop(key, None)
         if error:
             raise error
-        items = [m for m in self.history.get(key, []) if m.id > min_id]
+        source = self.replies.get((key, reply_to), []) if reply_to else self.history.get(key, [])
+        items = [m for m in source if m.id > min_id]
         items.sort(key=lambda m: m.id, reverse=not reverse)
         return items[:limit] if limit else items
 
@@ -182,6 +192,102 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
     def test_poll_interval_default(self):
         self.assertEqual(monitor.POLL_SECONDS, 60)
+
+
+
+def channel(ident, username=None):
+    return types.Channel(
+        id=ident, access_hash=ident, title=f"Channel {ident}", photo=types.ChatPhotoEmpty(),
+        date=None, username=username, broadcast=True,
+    )
+
+
+def full(linked=None):
+    return SimpleNamespace(
+        full_chat=SimpleNamespace(linked_chat_id=linked.id if linked else None),
+        chats=[linked] if linked else [],
+    )
+
+
+class DiscussionTests(unittest.IsolatedAsyncioTestCase):
+    setUp = MonitorTests.setUp
+
+    def setUp_channels(self):
+        self.news = channel(1, "news")
+        self.group = chat(20, "news_chat")
+        joined = chat(30, "joined_chat", left=False)
+        self.client.dialogs = [self.news, channel(2), channel(3), chat(40)]
+        self.client.full = {1: full(self.group), 2: full(joined), 3: full()}
+        self.key = utils.get_peer_id(self.group)
+
+    async def test_refresh_keeps_only_unjoined_discussions(self):
+        self.setUp_channels()
+        self.assertTrue(await self.monitor.refresh_discussions())
+        self.assertEqual(list(self.monitor.discussions), [self.key])
+        self.assertEqual(self.monitor.discussions[self.key]["title"], "Комментарии: Channel 1")
+
+    async def test_comments_baseline_then_new_ones_without_channel_copies(self):
+        self.setUp_channels()
+        await self.monitor.refresh_discussions()
+        self.client.history[self.key] = [msg(5)]
+        await self.monitor.poll_discussions()
+        self.on_message.assert_not_awaited()
+        self.assertEqual(self.storage.discussion_last_ids, {self.key: 5})
+        copy = SimpleNamespace(id=7, message="пост", fwd_from=SimpleNamespace(channel_post=3))
+        self.client.history[self.key] += [msg(6, "продам ручку"), copy]
+        self.monitor.discussions[self.key]["next_at"] = 0
+        await self.monitor.poll_discussions()
+        self.assertEqual(self.on_message.await_count, 1)
+        args, kwargs = self.on_message.await_args
+        self.assertEqual(args[1].id, 6)
+        self.assertEqual(kwargs, {"link": None, "title": "Комментарии: Channel 1"})
+        self.assertEqual(Storage(self.tmp.name).discussion_last_ids, {self.key: 7})
+
+    async def test_saved_progress_survives_restart(self):
+        self.setUp_channels()
+        self.storage.set_discussion_last_ids({self.key: 5})
+        await self.monitor.refresh_discussions()
+        self.client.history[self.key] = [msg(5), msg(6, "новый")]
+        await self.monitor.poll_discussions()
+        self.assertEqual(self.on_message.await_args.args[1].id, 6)
+
+    async def test_private_discussion_is_read_through_post_replies(self):
+        self.setUp_channels()
+        await self.monitor.refresh_discussions()
+        self.client.fail[self.key] = ChannelPrivateError(request=None)
+        await self.monitor.poll_discussions()
+        item = self.monitor.discussions[self.key]
+        self.assertEqual(item["mode"], "replies")
+        item["last_id"], item["next_at"] = 99, 0
+        news_id = utils.get_peer_id(self.news)
+        post = SimpleNamespace(id=50, message="пост", replies=SimpleNamespace(replies=2))
+        self.client.history[news_id] = [post, SimpleNamespace(id=49, message="", replies=None)]
+        self.client.replies[(news_id, 50)] = [msg(99), msg(100, "куплю ручку")]
+        await self.monitor.poll_discussions()
+        self.assertEqual(self.on_message.await_count, 1)
+        self.assertEqual(self.on_message.await_args.kwargs["link"], "https://t.me/news/50?comment=100")
+
+    async def test_base_limits_which_discussions_are_polled(self):
+        self.setUp_channels()
+        await self.monitor.refresh_discussions()
+        self.storage.set_monitor_chats([{"id": -100999, "title": "Другой", "username": "other_chat"}])
+        self.client.calls.clear()
+        await self.monitor.poll_discussions()
+        self.assertEqual(self.client.calls, [])
+        self.storage.set_monitor_chats([{"id": utils.get_peer_id(self.news), "title": "N", "username": "news"}])
+        await self.monitor.poll_discussions()
+        self.assertEqual(self.client.calls, [("history", self.key, 0)])
+
+    async def test_long_flood_during_refresh_pauses(self):
+        self.setUp_channels()
+        error = FloodWaitError(request=None, capture=600)
+
+        async def flood(client, request):
+            raise error
+
+        with patch.object(FakeClient, "__call__", flood):
+            self.assertFalse(await self.monitor.refresh_discussions())
+        self.assertGreater(self.monitor.paused_until, time.monotonic() + 500)
 
 
 if __name__ == "__main__":

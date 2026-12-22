@@ -18,6 +18,7 @@ from telethon.extensions import html
 from telethon.tl.types.auth import SentCodeTypeApp
 
 from monitor import ChatMonitor
+from sense_filter import SenseFilter
 from storage import Storage
 
 
@@ -53,6 +54,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.bot.pending_logins = {}
         self.bot.pending_input = {}
         self.bot.recent_alerts = {}
+        self.bot.sense = SenseFilter(api_key="")
         self.bot.monitor = ChatMonitor(
             self.storage, lambda: self.bot.all_user_clients, self.bot.alert_message, lambda: self.bot.busy,
         )
@@ -554,3 +556,120 @@ class MonitorTests(BotTestCase):
 def bot_now():
     from datetime import datetime, timezone
     return datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)
+
+
+def answer(text):
+    return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+
+
+class RuleTests(BotTestCase):
+    def setUp(self):
+        super().setUp()
+        self.chat = types.Channel(
+            id=700, access_hash=1, title="Барахолка", photo=types.ChatPhotoEmpty(),
+            date=bot_now(), username="baraholka", megagroup=True,
+        )
+        self.chat_id = -1000000000700
+
+    group_event = MonitorTests.group_event
+    alerts = MonitorTests.alerts
+
+    def test_rules_parse_with_context_exclusions_and_sense(self):
+        entries = self.bot.parse_word_entries(
+            "Ручк* + паркер* parker*, перо* - двер* замок*\n"
+            "кот, пёс\n"
+            "ручк* ? Ручка для письма,  например Parker, а не дверная"
+        )
+        self.assertEqual(entries, [
+            "ручк* + паркер* parker* перо* - двер* замок*",
+            "кот", "пёс",
+            "ручк* ? Ручка для письма, например Parker, а не дверная",
+        ])
+        main, plus, minus = self.bot.parse_rule(entries[3])
+        self.assertEqual((main, plus, minus), ("ручк*", [], []))
+        self.assertEqual(self.bot.rule_sense(entries[3]), "Ручка для письма, например Parker, а не дверная")
+
+    def test_rule_tells_pen_from_door_handle(self):
+        self.bot.watch_words = ["ручк* + паркер* parker* перо* пишет* - двер* замок* фурнитур*"]
+        self.assertTrue(self.bot.match_words("Продам ручку Паркер, пишет отлично"))
+        self.assertTrue(self.bot.match_words("Подарили ручку Parker"))
+        self.assertIsNone(self.bot.match_words("Сломалась дверная ручка паркер"))
+        self.assertIsNone(self.bot.match_words("Ручка от двери"))
+        self.bot.watch_words = ["кот", "ёлка"]
+        self.assertIsNone(self.bot.match_words("который час"))
+        self.assertEqual(self.bot.match_words("Продаю елку"), None)
+        self.bot.watch_words = ["ёлк*"]
+        self.assertEqual(self.bot.match_words("Продаю елку"), "ёлк*")
+
+    async def test_new_rule_replaces_old_one_and_delword_removes_it_by_word(self):
+        self.bot.watch_words = ["ручк* + перо*"]
+        await self.bot.add_words(self.event, "ручк* ? ручка для письма")
+        self.assertEqual(self.bot.watch_words, ["ручк* ? ручка для письма"])
+        self.assertIn("NANOGPT_API_KEY", self.responses()[-1])
+        self.event.message = SimpleNamespace(text="/delword ручк*", media=None)
+        await self.bot.cmd_delword(self.event)
+        self.assertEqual(Storage(self.tmp.name).watch_words, [])
+
+    async def test_alert_highlights_the_rule_word(self):
+        self.bot.watch_words = ["ручк* + паркер*"]
+        await self.bot.on_group_message(self.group_event("Продам ручку Паркер"))
+        self.assertIn("Продам <b>ручку</b> Паркер", self.alerts()[0])
+
+    async def test_ai_yes_alerts_and_no_skips(self):
+        self.bot.watch_words = ["ручк* ? ручка для письма, не дверная"]
+        self.bot.sense = SenseFilter(api_key="key")
+        self.bot.sense.post = MagicMock(return_value=answer("Да."))
+        await self.bot.on_group_message(self.group_event("Ищу ручку Parker", msg_id=1))
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("ИИ: подходит по смыслу", self.alerts()[0])
+        payload = self.bot.sense.post.call_args.args[0]
+        self.assertEqual(payload["model"], "deepseek-chat")
+        self.assertIn("ручка для письма, не дверная", payload["messages"][1]["content"])
+        self.assertIn("Ищу ручку Parker", payload["messages"][1]["content"])
+        self.bot.sense.post.return_value = answer("нет")
+        await self.bot.on_group_message(self.group_event("Поменял ручку на двери", msg_id=2))
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual((self.bot.sense.accepted, self.bot.sense.rejected), (1, 1))
+
+    async def test_ai_failure_still_alerts_with_a_note(self):
+        import urllib.error
+        self.bot.watch_words = ["ручк* ? ручка для письма"]
+        self.bot.sense = SenseFilter(api_key="key")
+        self.bot.sense.post = MagicMock(side_effect=urllib.error.URLError("down"))
+        await self.bot.on_group_message(self.group_event("Ищу ручку"))
+        self.assertIn("ИИ не проверил (NanoGPT не ответил)", self.alerts()[0])
+
+    async def test_without_key_sense_rules_alert_with_a_note(self):
+        self.bot.watch_words = ["ручк* ? ручка для письма"]
+        await self.bot.on_group_message(self.group_event("Ищу ручку"))
+        self.assertIn("ИИ-проверка выключена", self.alerts()[0])
+
+    async def test_plain_word_needs_no_ai_and_rejected_rule_falls_through(self):
+        self.bot.sense = SenseFilter(api_key="key")
+        self.bot.sense.post = MagicMock(return_value=answer("нет"))
+        self.bot.watch_words = ["паркер", "ручк* ? ручка для письма"]
+        await self.bot.on_group_message(self.group_event("ручка паркер", msg_id=1))
+        self.bot.sense.post.assert_not_called()
+        self.bot.watch_words = ["перо* ? перо для письма", "ручк*"]
+        await self.bot.on_group_message(self.group_event("перо и ручка", msg_id=2))
+        self.assertEqual(self.bot.sense.post.call_count, 1)
+        self.assertEqual(len(self.alerts()), 2)
+        self.assertIn("<code>ручк*</code>", self.alerts()[1])
+
+    async def test_comment_alert_uses_comment_link_and_channel_title(self):
+        self.bot.watch_words = ["продам"]
+        event = self.group_event("продам ручку")
+        sent = await self.bot.alert_message(
+            self.chat, event.message, link="https://t.me/news/50?comment=7", title="Комментарии: Новости",
+        )
+        self.assertTrue(sent)
+        self.assertIn("Комментарии: Новости", self.alerts()[0])
+        self.assertIn("https://t.me/news/50?comment=7", self.alerts()[0])
+
+    def test_monitor_text_shows_comments_and_ai_status(self):
+        self.bot.monitor.discussions = {1: {}, 2: {}}
+        text = self.bot.monitor_text()
+        self.assertIn("обсуждений без вступления <b>2</b>", text)
+        self.assertIn("нет ключа NANOGPT_API_KEY", text)
+        self.bot.sense = SenseFilter(api_key="key")
+        self.assertIn("ИИ-проверка включена (deepseek-chat)", self.bot.monitor_text())

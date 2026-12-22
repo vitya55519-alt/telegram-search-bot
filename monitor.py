@@ -1,8 +1,10 @@
-"""База чатов для мониторинга слов.
+"""Мониторинг слов: база чатов и комментарии каналов.
 
-Чаты добавляются ссылками. Сообщения из чатов, где подключённый аккаунт состоит,
-приходят мгновенно через обновления Telegram (bot.on_group_message). Открытые чаты,
-где аккаунт не состоит, бот опрашивает раз в POLL_SECONDS, не вступая в них.
+Сообщения из чатов, где подключённый аккаунт состоит, приходят мгновенно через
+обновления Telegram (bot.on_group_message). Остальное бот опрашивает сам, не вступая:
+- открытые чаты из базы — раз в POLL_SECONDS;
+- группы обсуждений (комментарии) каналов из подписок, где аккаунт не состоит:
+  открытые — раз в COMMENTS_POLL_SECONDS, закрытые — через комментарии к последним постам.
 """
 
 import asyncio
@@ -12,7 +14,7 @@ import re
 import time
 
 from telethon import functions, types, utils
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import ChannelPrivateError, FloodWaitError, RPCError
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,11 @@ POLL_GAP = 1.0
 POLL_BATCH = 200
 MAX_CHATS = int(os.getenv("MONITOR_MAX_CHATS", "500"))
 FLOOD_SLEEP_MAX = 60
+COMMENTS_POLL_SECONDS = int(os.getenv("MONITOR_COMMENTS_SECONDS", "120"))
+CLOSED_POLL_SECONDS = 600
+CLOSED_POSTS = 3
+DISCOVERY_SECONDS = 6 * 3600
+MAX_DISCUSSION_CHANNELS = 300
 
 LINK = re.compile(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(.+)$", re.I)
 USERNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
@@ -80,6 +87,8 @@ class ChatMonitor:
         self.realtime = set()
         self.failures = {}
         self.paused_until = 0
+        self.discussions = {}
+        self.discovered_at = 0
 
     @property
     def chats(self) -> list[dict]:
@@ -247,11 +256,162 @@ class ChatMonitor:
             self.storage.set_monitor_last_ids(last_ids)
         return seen
 
+    # ------------------------------------------------- комментарии каналов
+    async def full_channel(self, client, channel):
+        """GetFullChannel с ожиданием короткого лимита. FloodWaitError — длинный лимит."""
+        request = functions.channels.GetFullChannelRequest(channel=channel)
+        try:
+            return await client(request)
+        except FloodWaitError as error:
+            if error.seconds > FLOOD_SLEEP_MAX:
+                raise
+            await asyncio.sleep(error.seconds + 1)
+            return await client(request)
+
+    async def refresh_discussions(self) -> bool:
+        """Находит обсуждения каналов из подписок, где аккаунт не состоит. False — прервано."""
+        saved = self.storage.discussion_last_ids
+        found, channels = {}, 0
+        for client in self.get_clients():
+            try:
+                async for dialog in client.iter_dialogs():
+                    if self.is_busy():
+                        return False
+                    channel = dialog.entity
+                    if not (isinstance(channel, types.Channel) and channel.broadcast):
+                        continue
+                    channels += 1
+                    if channels > MAX_DISCUSSION_CHANNELS:
+                        break
+                    try:
+                        full = await self.full_channel(client, channel)
+                    except (RPCError, ValueError, TypeError) as error:
+                        if isinstance(error, FloodWaitError):
+                            raise
+                        continue
+                    await asyncio.sleep(POLL_GAP)
+                    linked_id = getattr(full.full_chat, "linked_chat_id", None)
+                    linked = next((c for c in full.chats if c.id == linked_id), None)
+                    if linked is None or not getattr(linked, "left", False):
+                        continue  # обсуждения нет или аккаунт в нём — придёт сразу
+                    key = utils.get_peer_id(linked)
+                    old = self.discussions.get(key, {})
+                    found[key] = {
+                        "entity": linked, "parent": channel, "client": client,
+                        "title": f"Комментарии: {channel.title}",
+                        "mode": old.get("mode", "history"), "next_at": old.get("next_at", 0),
+                        "last_id": old.get("last_id") or saved.get(key, 0),
+                    }
+            except FloodWaitError as error:
+                self.paused_until = time.monotonic() + error.seconds
+                logger.warning("Комментарии: поиск обсуждений прерван лимитом %s с", error.seconds)
+                return False
+            except (RPCError, ValueError, TypeError, ConnectionError) as error:
+                logger.warning("Комментарии: не удалось прочитать подписки (%s)", type(error).__name__)
+                return False
+        self.discussions = found
+        logger.info("Комментарии: каналов %s, обсуждений без вступления %s", channels, len(found))
+        return True
+
+    @staticmethod
+    def is_channel_copy(message) -> bool:
+        """Пост канала, автоматически продублированный в обсуждение."""
+        forward = getattr(message, "fwd_from", None)
+        return bool(forward and getattr(forward, "channel_post", None))
+
+    async def discussion_history(self, item):
+        client, last_id = item["client"], item["last_id"]
+        if last_id:
+            messages = await client.get_messages(
+                item["entity"], min_id=last_id, reverse=True, limit=POLL_BATCH
+            )
+        else:
+            messages = await client.get_messages(item["entity"], limit=1)
+        return [(message, None) for message in messages if message.id > last_id]
+
+    async def discussion_replies(self, item):
+        """Закрытое обсуждение: комментарии к последним постам канала, без вступления."""
+        client, parent, last_id = item["client"], item["parent"], item["last_id"]
+        posts = await client.get_messages(parent, limit=CLOSED_POSTS)
+        found = []
+        for post in posts:
+            if not getattr(getattr(post, "replies", None), "replies", 0):
+                continue
+            replies = await client.get_messages(parent, reply_to=post.id, min_id=last_id, limit=POLL_BATCH)
+            base = (
+                f"https://t.me/{parent.username}/{post.id}" if parent.username
+                else f"https://t.me/c/{parent.id}/{post.id}"
+            )
+            found += [(m, f"{base}?comment={m.id}") for m in replies if m.id > last_id]
+            await asyncio.sleep(POLL_GAP)
+        return found
+
+    async def poll_discussions(self) -> int:
+        """Один обход обсуждений, которым пора. Возвращает число новых комментариев."""
+        if not self.discussions or self.is_busy() or time.monotonic() < self.paused_until:
+            return 0
+        clients, base = self.get_clients(), self.ids
+        last_ids, seen = {}, 0
+        for key, item in list(self.discussions.items()):
+            now = time.monotonic()
+            if self.is_busy():
+                break
+            if item["client"] not in clients or item["next_at"] > now:
+                continue
+            if base and key not in base and utils.get_peer_id(item["parent"]) not in base:
+                continue
+            closed = item["mode"] == "replies"
+            try:
+                fresh = await (self.discussion_replies(item) if closed else self.discussion_history(item))
+            except ChannelPrivateError:
+                if closed:
+                    item["next_at"] = now + CLOSED_POLL_SECONDS * 6
+                else:
+                    item["mode"] = "replies"
+                continue
+            except FloodWaitError as error:
+                if error.seconds > FLOOD_SLEEP_MAX:
+                    self.paused_until = time.monotonic() + error.seconds
+                    logger.warning("Комментарии: пауза %s с по лимиту Telegram", error.seconds)
+                    break
+                await asyncio.sleep(error.seconds + 1)
+                continue
+            except (RPCError, ValueError, TypeError) as error:
+                if self.failures.get(key) != type(error).__name__:
+                    self.failures[key] = type(error).__name__
+                    logger.info("Комментарии %s: %s", item["title"], type(error).__name__)
+                item["next_at"] = now + CLOSED_POLL_SECONDS
+                continue
+            self.failures.pop(key, None)
+            item["next_at"] = now + (CLOSED_POLL_SECONDS if closed else COMMENTS_POLL_SECONDS)
+            if fresh:
+                fresh.sort(key=lambda pair: pair[0].id)
+                if item["last_id"]:
+                    for message, link in fresh:
+                        if self.is_channel_copy(message):
+                            continue
+                        seen += 1
+                        try:
+                            await self.on_message(item["entity"], message, link=link, title=item["title"])
+                        except Exception:
+                            logger.exception("Ошибка обработки комментария")
+                item["last_id"] = fresh[-1][0].id
+                last_ids[key] = item["last_id"]
+            await asyncio.sleep(POLL_GAP)
+        if last_ids:
+            self.storage.set_discussion_last_ids(last_ids)
+        return seen
+
     async def run(self) -> None:
         while True:
             started = time.monotonic()
             try:
+                due = time.monotonic() - self.discovered_at > DISCOVERY_SECONDS
+                if due and self.get_clients() and not self.is_busy():
+                    if await self.refresh_discussions():
+                        self.discovered_at = time.monotonic()
                 await self.poll_once()
+                await self.poll_discussions()
             except Exception:
                 logger.exception("Ошибка мониторинга чатов")
             await asyncio.sleep(max(5, POLL_SECONDS - (time.monotonic() - started)))
