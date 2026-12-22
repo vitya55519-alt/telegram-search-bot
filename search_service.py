@@ -8,9 +8,15 @@ from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
 from telethon import functions, types, utils
-from telethon.errors import ChatAdminRequiredError, FloodWaitError, RPCError
+from telethon.errors import (
+    ChannelPrivateError, ChatAdminRequiredError, FloodWaitError, RPCError,
+)
 
 logger = logging.getLogger(__name__)
+# Короткие флуд-лимиты Telegram (обычно 3–30 с) пережидаем и продолжаем поиск.
+FLOOD_PAUSE_MAX = 60
+# Но суммарно ждём не больше 4 минут за поиск, чтобы уложиться в 10 минут.
+FLOOD_PAUSE_TOTAL = 240
 PUBLIC_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/([0-9]+))?/?")
 RESERVED = {"joinchat", "share", "proxy", "socks", "addstickers", "addemoji", "invoice"}
 
@@ -87,22 +93,14 @@ def fmt_user(user):
     return name or str(user.id)
 
 
-class SearchRunner:
-    def __init__(self, client, user, max_chats=300, per_chat=300, progress=None):
+class BaseRunner:
+    def __init__(self, client, progress=None):
         self.client = client
-        self.user = user
-        self.max_chats = max_chats
-        self.per_chat = per_chat
         self.progress = progress
-        self.chats = {}
-        self.joined = set()
-        self.mentions = {}
         self.notes = []
-        self.checked = 0
-        self.external_checked = 0
-        self.skipped = 0
         self.retry_after = 0
         self.last_progress = 0
+        self.paused = 0
 
     def note(self, text):
         if text not in self.notes:
@@ -114,19 +112,54 @@ class SearchRunner:
         self.last_progress = time.monotonic()
         await self.progress(text)
 
+    async def pause(self, error):
+        """Пережидает короткий флуд-лимит. False — лимит длинный, поиск надо остановить."""
+        seconds = max(int(error.seconds), 0)
+        if seconds > FLOOD_PAUSE_MAX or self.paused + seconds + 1 > FLOOD_PAUSE_TOTAL:
+            self.retry_after = max(self.retry_after, seconds)
+            self.note(f"Telegram остановил запросы на {seconds} с. Показана уже найденная часть.")
+            return False
+        self.paused += seconds + 1
+        self.last_progress = 0
+        await self.notify(f"Telegram попросил подождать {seconds} с — жду и продолжаю…")
+        await asyncio.sleep(seconds + 1)
+        return True
+
+    async def call(self, make, timeout):
+        """Выполняет запрос, пережидая короткие флуд-лимиты; длинный пробрасывает."""
+        while True:
+            try:
+                return await asyncio.wait_for(make(), timeout=timeout)
+            except FloodWaitError as error:
+                if not await self.pause(error):
+                    raise
+
     async def request(self, request, label):
         try:
-            return await asyncio.wait_for(self.client(request), timeout=25)
-        except FloodWaitError as error:
-            self.retry_after = max(self.retry_after, error.seconds)
-            self.note(f"Telegram остановил запросы на {error.seconds} с.")
+            return await self.call(lambda: self.client(request), 25)
+        except FloodWaitError:
             return None
         except (RPCError, asyncio.TimeoutError, ValueError) as error:
             logger.info("%s: %s", label, type(error).__name__)
             self.note(f"{label}: источник недоступен, охват неполный.")
             return None
 
-    def add_chat(self, entity, source, known=False):
+
+class SearchRunner(BaseRunner):
+    def __init__(self, client, user, max_chats=300, per_chat=300, progress=None):
+        super().__init__(client, progress)
+        self.user = user
+        self.max_chats = max_chats
+        self.per_chat = per_chat
+        self.chats = {}
+        self.joined = set()
+        self.mentions = {}
+        self.checked = 0
+        self.external_checked = 0
+        self.skipped = 0
+        self.closed = []
+
+    def add_chat(self, entity, source, known=False, followed=False):
         if not isinstance(entity, (types.Channel, types.Chat)):
             return None
         key = utils.get_peer_id(entity)
@@ -134,6 +167,8 @@ class SearchRunner:
             self.joined.add(key)
         is_joined = key in self.joined
         if key in self.chats:
+            if followed:
+                self.chats[key]["followed"] = True
             return self.chats[key]
         if is_joined:
             if len(self.joined) > self.max_chats:
@@ -148,14 +183,32 @@ class SearchRunner:
             self.note("Достигнут общий предел источников.")
             return None
         public = isinstance(entity, types.Channel) and bool(entity.username)
-        if not public and not is_joined:
+        # Закрытое обсуждение канала, на который аккаунт подписан, тоже пробуем.
+        if not public and not is_joined and not followed:
             return None
         chat = {
             "entity": entity, "name": entity.title, "public": public,
             "source": source, "messages": {}, "limited": False,
+            "followed": followed,
         }
         self.chats[key] = chat
         return chat
+
+    def priority(self, key, chat):
+        """Сначала свои группы и обсуждения каналов из подписок, потом внешние, каналы в конце."""
+        entity = chat["entity"]
+        broadcast = isinstance(entity, types.Channel) and bool(entity.broadcast)
+        if chat["source"] == "profile":
+            return 1
+        if key in self.joined:
+            return 3 if broadcast else 0
+        if chat.get("followed"):
+            return 0
+        if broadcast or chat["source"] == "recommendations":
+            return 4
+        if chat["source"] in ("public_posts", "web"):
+            return 1
+        return 2
 
     def remember(self, chat, message):
         if not isinstance(message, types.Message):
@@ -176,16 +229,22 @@ class SearchRunner:
             self.mentions[key] = item
 
     async def discover(self):
-        await self.notify("Ищу открытые группы и обсуждения вне подписок…")
-        try:
-            async for dialog in self.client.iter_dialogs():
-                self.add_chat(dialog.entity, "dialogs", known=True)
-        except FloodWaitError as error:
-            self.retry_after = max(self.retry_after, error.seconds)
-            self.note(f"Telegram остановил запросы на {error.seconds} с.")
-        except RPCError as error:
-            logger.info("Диалоги: %s", type(error).__name__)
-            self.note("Не удалось полностью прочитать список ваших групп.")
+        await self.notify("Собираю ваши группы и каналы…")
+        while True:
+            try:
+                async for dialog in self.client.iter_dialogs():
+                    self.add_chat(dialog.entity, "dialogs", known=True)
+                break
+            except FloodWaitError as error:
+                if not await self.pause(error):
+                    break
+            except RPCError as error:
+                logger.info("Диалоги: %s", type(error).__name__)
+                self.note("Не удалось полностью прочитать список ваших групп.")
+                break
+
+        # Комментарии под постами каналов из подписок — самое вероятное место, ищем их первыми.
+        await self.discussions(followed=True)
 
         if self.user.username:
             await self.public_posts()
@@ -220,10 +279,19 @@ class SearchRunner:
                 for channel in response.chats:
                     self.add_chat(channel, "recommendations")
 
-        for chat in list(self.chats.values()):
+        await self.discussions(followed=False)
+
+    async def discussions(self, followed):
+        """Добавляет группы обсуждений каналов: из подписок или найденных вне них."""
+        for key, chat in list(self.chats.items()):
             entity = chat["entity"]
             if not isinstance(entity, types.Channel) or not entity.broadcast:
                 continue
+            if (key in self.joined) != followed or chat.get("linked_checked"):
+                continue
+            if self.retry_after:
+                break
+            chat["linked_checked"] = True
             await self.notify(f"Ищу обсуждения каналов. Источников: {len(self.chats)}…")
             full = await self.request(
                 functions.channels.GetFullChannelRequest(channel=entity),
@@ -233,7 +301,7 @@ class SearchRunner:
                 linked_id = full.full_chat.linked_chat_id
                 for linked in full.chats:
                     if linked.id == linked_id:
-                        self.add_chat(linked, "discussion")
+                        self.add_chat(linked, "discussion", followed=followed)
 
     async def public_posts(self):
         query = f"@{self.user.username}"
@@ -299,12 +367,10 @@ class SearchRunner:
                 break
             if username not in resolved:
                 try:
-                    resolved[username] = await asyncio.wait_for(
-                        self.client.get_entity("@" + username), timeout=15,
+                    resolved[username] = await self.call(
+                        lambda: self.client.get_entity("@" + username), 15,
                     )
-                except FloodWaitError as error:
-                    self.retry_after = max(self.retry_after, error.seconds)
-                    self.note(f"Telegram остановил запросы на {error.seconds} с.")
+                except FloodWaitError:
                     break
                 except (RPCError, ValueError, asyncio.TimeoutError):
                     resolved[username] = None
@@ -313,13 +379,11 @@ class SearchRunner:
             if not chat or message_id is None:
                 continue
             try:
-                message = await asyncio.wait_for(
-                    self.client.get_messages(entity, ids=message_id), timeout=15,
+                message = await self.call(
+                    lambda: self.client.get_messages(entity, ids=message_id), 15,
                 )
                 self.remember(chat, message)
-            except FloodWaitError as error:
-                self.retry_after = max(self.retry_after, error.seconds)
-                self.note(f"Telegram остановил запросы на {error.seconds} с.")
+            except FloodWaitError:
                 break
             except (RPCError, ValueError, asyncio.TimeoutError):
                 self.note("Часть публикаций из интернет-поиска недоступна в Telegram.")
@@ -377,29 +441,26 @@ class SearchRunner:
                         await self.discover()
                 except asyncio.TimeoutError:
                     self.note("Время обнаружения источников истекло; проверяю уже найденные.")
-                external = [(k, c) for k, c in self.chats.items() if k not in self.joined]
-                joined = [(k, c) for k, c in self.chats.items() if k in self.joined]
-                items = []
-                for index in range(max(len(external), len(joined))):
-                    if index < len(external):
-                        items.append(external[index])
-                    if index < len(joined):
-                        items.append(joined[index])
+                items = sorted(self.chats.items(), key=lambda item: self.priority(*item))
                 if len(items) > self.max_chats:
                     self.note(f"За один поиск проверяется не более {self.max_chats} групп; охват неполный.")
                 for index, (key, chat) in enumerate(items[:self.max_chats], 1):
                     await self.notify(
                         f"Проверяю группы: {index}/{min(len(items), self.max_chats)}. "
-                        f"Вне подписок проверено: {self.external_checked}."
+                        f"Найдено сообщений: {sum(len(c['messages']) for c in self.chats.values())}."
                     )
                     try:
-                        await asyncio.wait_for(self.scan_chat(chat), timeout=30)
+                        await self.call(lambda: self.scan_chat(chat), 30)
                         self.checked += 1
                         self.external_checked += int(key not in self.joined)
-                    except FloodWaitError as error:
-                        self.retry_after = max(self.retry_after, error.seconds)
-                        self.note(f"Telegram остановил запросы на {error.seconds} с. Показана уже найденная часть.")
+                    except FloodWaitError:
                         break
+                    except ChannelPrivateError:
+                        if chat.get("followed") and key not in self.joined:
+                            self.closed.append(chat["name"])
+                        else:
+                            self.skipped += 1
+                        logger.info("Проверка группы: ChannelPrivateError")
                     except (RPCError, ValueError, asyncio.TimeoutError) as error:
                         self.skipped += 1
                         logger.info("Проверка группы: %s", type(error).__name__)
@@ -408,45 +469,34 @@ class SearchRunner:
             self.note("Достигнут предел 10 минут; показана уже найденная часть.")
         if self.skipped:
             self.note(f"Не удалось проверить групп: {self.skipped}.")
-        return self.result()
+        if self.closed:
+            names = ", ".join(self.closed[:3]) + ("…" if len(self.closed) > 3 else "")
+            self.note(
+                f"Закрытые обсуждения каналов из подписок: {len(self.closed)} ({names}). "
+                "Вступите в группу обсуждения, чтобы бот искал там."
+            )
+        result = self.result()
+        logger.info(
+            "Поиск %s: источников %d (своих %d, обсуждений подписок %d), проверено %d, "
+            "пропущено %d, закрытых %d, ожидание лимитов %d с, стоп %d с, найдено %d в %d чатах",
+            self.user.id, len(self.chats), len(self.joined),
+            sum(1 for c in self.chats.values() if c.get("followed")),
+            self.checked, self.skipped, len(self.closed), self.paused, self.retry_after,
+            result["total_messages"], len(result["chats"]),
+        )
+        return result
 
 
-class PhraseSearchRunner:
+class PhraseSearchRunner(BaseRunner):
     def __init__(self, client, phrase, max_chats=300, per_chat=300, progress=None):
-        self.client = client
+        super().__init__(client, progress)
         self.phrase = phrase
         self.phrase_lower = phrase.lower()
         self.max_chats = max_chats
         self.per_chat = per_chat
-        self.progress = progress
         self.chats = {}
-        self.notes = []
         self.checked = 0
         self.skipped = 0
-        self.retry_after = 0
-        self.last_progress = 0
-
-    def note(self, text):
-        if text not in self.notes:
-            self.notes.append(text)
-
-    async def notify(self, text):
-        if not self.progress or time.monotonic() - self.last_progress < 4:
-            return
-        self.last_progress = time.monotonic()
-        await self.progress(text)
-
-    async def request(self, request, label):
-        try:
-            return await asyncio.wait_for(self.client(request), timeout=25)
-        except FloodWaitError as error:
-            self.retry_after = max(self.retry_after, error.seconds)
-            self.note(f"Telegram остановил запросы на {error.seconds} с.")
-            return None
-        except (RPCError, asyncio.TimeoutError, ValueError) as error:
-            logger.info("%s: %s", label, type(error).__name__)
-            self.note(f"{label}: источник недоступен, охват неполный.")
-            return None
 
     def add_chat(self, entity, source):
         if not isinstance(entity, types.Channel):
@@ -554,12 +604,10 @@ class PhraseSearchRunner:
                 break
             if username not in resolved:
                 try:
-                    resolved[username] = await asyncio.wait_for(
-                        self.client.get_entity("@" + username), timeout=15,
+                    resolved[username] = await self.call(
+                        lambda: self.client.get_entity("@" + username), 15,
                     )
-                except FloodWaitError as error:
-                    self.retry_after = max(self.retry_after, error.seconds)
-                    self.note(f"Telegram остановил запросы на {error.seconds} с.")
+                except FloodWaitError:
                     break
                 except (RPCError, ValueError, asyncio.TimeoutError):
                     resolved[username] = None
@@ -568,13 +616,11 @@ class PhraseSearchRunner:
             if not chat or message_id is None:
                 continue
             try:
-                message = await asyncio.wait_for(
-                    self.client.get_messages(entity, ids=message_id), timeout=15,
+                message = await self.call(
+                    lambda: self.client.get_messages(entity, ids=message_id), 15,
                 )
                 self.remember(chat, message)
-            except FloodWaitError as error:
-                self.retry_after = max(self.retry_after, error.seconds)
-                self.note(f"Telegram остановил запросы на {error.seconds} с.")
+            except FloodWaitError:
                 break
             except (RPCError, ValueError, asyncio.TimeoutError):
                 self.note("Часть публикаций из интернет-поиска недоступна в Telegram.")
@@ -587,6 +633,8 @@ class PhraseSearchRunner:
             ):
                 count += 1
                 self.remember(chat, message)
+        except FloodWaitError:
+            raise
         except (ChatAdminRequiredError, RPCError, ValueError, asyncio.TimeoutError):
             try:
                 async for message in self.client.iter_messages(
@@ -595,6 +643,8 @@ class PhraseSearchRunner:
                     if self.matches(message):
                         count += 1
                         self.remember(chat, message)
+            except FloodWaitError:
+                raise
             except Exception:
                 pass
         if count > self.per_chat:
@@ -635,11 +685,9 @@ class PhraseSearchRunner:
                         f"Проверяю группы: {index}/{min(len(items), self.max_chats)}."
                     )
                     try:
-                        await asyncio.wait_for(self.scan_chat(chat), timeout=30)
+                        await self.call(lambda: self.scan_chat(chat), 30)
                         self.checked += 1
-                    except FloodWaitError as error:
-                        self.retry_after = max(self.retry_after, error.seconds)
-                        self.note(f"Telegram остановил запросы на {error.seconds} с. Показана уже найденная часть.")
+                    except FloodWaitError:
                         break
                     except (RPCError, ValueError, asyncio.TimeoutError) as error:
                         self.skipped += 1
@@ -652,44 +700,18 @@ class PhraseSearchRunner:
         return self.result()
 
 
-class BulkSearchRunner:
+class BulkSearchRunner(BaseRunner):
     def __init__(self, client, users, max_chats=300, per_chat=100, scan_limit=5000, progress=None):
-        self.client = client
+        super().__init__(client, progress)
         self.users = users
         self.target_ids = set(users.keys())
         self.max_chats = max_chats
         self.per_chat = per_chat
         self.scan_limit = scan_limit
-        self.progress = progress
         self.chats = {}
-        self.notes = []
         self.checked = 0
         self.skipped = 0
-        self.retry_after = 0
-        self.last_progress = 0
         self.user_counts = {user_id: 0 for user_id in users}
-
-    def note(self, text):
-        if text not in self.notes:
-            self.notes.append(text)
-
-    async def notify(self, text):
-        if not self.progress or time.monotonic() - self.last_progress < 4:
-            return
-        self.last_progress = time.monotonic()
-        await self.progress(text)
-
-    async def request(self, request, label):
-        try:
-            return await asyncio.wait_for(self.client(request), timeout=25)
-        except FloodWaitError as error:
-            self.retry_after = max(self.retry_after, error.seconds)
-            self.note(f"Telegram остановил запросы на {error.seconds} с.")
-            return None
-        except (RPCError, asyncio.TimeoutError, ValueError) as error:
-            logger.info("%s: %s", label, type(error).__name__)
-            self.note(f"{label}: источник недоступен, охват неполный.")
-            return None
 
     def add_chat(self, entity, source):
         if not isinstance(entity, (types.Channel, types.Chat)):
@@ -731,17 +753,20 @@ class BulkSearchRunner:
 
     async def discover(self):
         await self.notify("Собираю список ваших групп…")
-        try:
-            async for dialog in self.client.iter_dialogs():
-                if isinstance(dialog.entity, types.User):
-                    continue
-                self.add_chat(dialog.entity, "dialogs")
-        except FloodWaitError as error:
-            self.retry_after = max(self.retry_after, error.seconds)
-            self.note(f"Telegram остановил запросы на {error.seconds} с.")
-        except RPCError as error:
-            logger.info("Диалоги: %s", type(error).__name__)
-            self.note("Не удалось полностью прочитать список ваших групп.")
+        while True:
+            try:
+                async for dialog in self.client.iter_dialogs():
+                    if isinstance(dialog.entity, types.User):
+                        continue
+                    self.add_chat(dialog.entity, "dialogs")
+                break
+            except FloodWaitError as error:
+                if not await self.pause(error):
+                    break
+            except RPCError as error:
+                logger.info("Диалоги: %s", type(error).__name__)
+                self.note("Не удалось полностью прочитать список ваших групп.")
+                break
 
     async def scan_chat(self, chat):
         try:
@@ -756,8 +781,12 @@ class BulkSearchRunner:
                         chat["entity"], from_user=user_id, limit=self.per_chat,
                     ):
                         self.remember(chat, message)
+                except FloodWaitError:
+                    raise
                 except (ChatAdminRequiredError, RPCError, ValueError, asyncio.TimeoutError):
                     continue
+        except FloodWaitError:
+            raise
         except (RPCError, ValueError, asyncio.TimeoutError):
             pass
 
@@ -799,11 +828,9 @@ class BulkSearchRunner:
                         f"Найдено сообщений: {sum(self.user_counts.values())}."
                     )
                     try:
-                        await asyncio.wait_for(self.scan_chat(chat), timeout=30)
+                        await self.call(lambda: self.scan_chat(chat), 30)
                         self.checked += 1
-                    except FloodWaitError as error:
-                        self.retry_after = max(self.retry_after, error.seconds)
-                        self.note(f"Telegram остановил запросы на {error.seconds} с. Показана уже найденная часть.")
+                    except FloodWaitError:
                         break
                     except (RPCError, ValueError, asyncio.TimeoutError) as error:
                         self.skipped += 1
