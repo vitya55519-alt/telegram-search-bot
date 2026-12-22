@@ -56,6 +56,9 @@ MAX_CHATS = int(os.getenv("MAX_CHATS", "300"))
 BULK_SCAN_LIMIT = int(os.getenv("BULK_SCAN_LIMIT", "5000"))
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "30"))
 LOGIN_TTL = 600
+# Поиск для всех в личке бота; аккаунты, мониторинг и /bulk — только админу. PUBLIC_SEARCH=0 — только админу.
+PUBLIC_SEARCH = os.getenv("PUBLIC_SEARCH", "1").strip().lower() not in ("0", "false", "no", "")
+PUBLIC_COOLDOWN_SECONDS = int(os.getenv("PUBLIC_COOLDOWN_SECONDS", "120"))
 
 if not all([API_ID, API_HASH, BOT_TOKEN, ADMIN_ID]):
     raise ValueError("Заполните API_ID, API_HASH, BOT_TOKEN и ADMIN_ID!")
@@ -153,6 +156,7 @@ class DeepSearchBot:
         self.watch_words = self.storage.watch_words
         self.pending_logins = {}
         self.pending_input = {}
+        self.search_cooldowns = {}
         self.recent_alerts = {}
         self.sense = SenseFilter()
         self.watchdog_task = None
@@ -393,8 +397,28 @@ class DeepSearchBot:
             f"Подключено аккаунтов: <b>{len(self.clients)}</b>, на связи: <b>{online}</b>."
         )
 
+    @staticmethod
+    def public_text() -> str:
+        return (
+            "👋 Привет. Пришлите одно из:\n"
+            "• <code>@nickname</code> — ник человека\n"
+            "• <code>123456789</code> — его ID\n"
+            "• <code>+7 999 123-45-67</code> — телефон\n\n"
+            "И я найду его сообщения в группах.\n"
+            "Поиск по фразе: <code>/web фраза</code>"
+        )
+
+    def can_search(self, event) -> bool:
+        """Искать можно только в личке бота: админу всегда, остальным — если PUBLIC_SEARCH."""
+        return self.is_admin(event) or (bool(event.is_private) and PUBLIC_SEARCH)
+
     async def deny(self, event) -> None:
-        await event.respond(NO_ACCESS.format(event.sender_id), parse_mode="html")
+        if not event.is_private:
+            return
+        if PUBLIC_SEARCH:
+            await event.respond(self.public_text(), parse_mode="html")
+        else:
+            await event.respond(NO_ACCESS.format(event.sender_id), parse_mode="html")
 
     async def cmd_start(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /start от ID %s", event.sender_id)
@@ -411,7 +435,7 @@ class DeepSearchBot:
 
     async def cmd_search(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /search от ID %s", event.sender_id)
-        if not self.is_admin(event):
+        if not self.can_search(event):
             await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
@@ -434,7 +458,12 @@ class DeepSearchBot:
         if not text and not is_contact and not (waiting and has_file):
             return
         if not self.is_admin(event):
-            await self.deny(event)
+            if not event.is_private:
+                return
+            if text and self.can_search(event):
+                await self.run_search(event, text)
+            else:
+                await self.deny(event)
             return
         if text.lower() in {"отмена", "отменить", "cancel"}:
             if self.pending_input.pop(event.sender_id, None):
@@ -474,6 +503,11 @@ class DeepSearchBot:
         """Сообщает, если искать нечем. Возвращает True, когда поиск невозможен."""
         if self.all_user_clients:
             return False
+        if not self.is_admin(event):
+            await event.respond("Поиск временно недоступен. Попробуйте позже.")
+            if self.clients:
+                asyncio.create_task(self.check_clients())
+            return True
         if self.clients:
             asyncio.create_task(self.check_clients())
             await event.respond(
@@ -630,7 +664,7 @@ class DeepSearchBot:
 
     async def cmd_web(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /web от ID %s", event.sender_id)
-        if not self.is_admin(event):
+        if not self.can_search(event):
             await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
@@ -1965,11 +1999,30 @@ class DeepSearchBot:
             return "Аккаунт потерял связь с Telegram — переподключаю. Повторите через минуту."
         return "Не удалось завершить поиск. Попробуйте позже."
 
+    async def reply_cooldown(self, event) -> bool:
+        """Пауза между поисками для всех, кроме админа. True — ответ уже отправлен."""
+        if self.is_admin(event):
+            return False
+        left = self.search_cooldowns.get(event.sender_id, 0) - time.monotonic()
+        if left <= 0:
+            return False
+        await event.respond(f"Следующий поиск можно через {int(left) + 1} с.")
+        return True
+
+    def start_cooldown(self, event) -> None:
+        if self.is_admin(event) or PUBLIC_COOLDOWN_SECONDS <= 0:
+            return
+        now = time.monotonic()
+        self.search_cooldowns = {k: v for k, v in self.search_cooldowns.items() if v > now}
+        self.search_cooldowns[event.sender_id] = now + PUBLIC_COOLDOWN_SECONDS
+
     async def run_search(self, event: events.NewMessage.Event, query: str) -> None:
         if await self.reply_no_accounts(event):
             return
         if self.busy:
             await event.respond("⏳ Уже ищу, подождите.")
+            return
+        if await self.reply_cooldown(event):
             return
 
         remaining = self.next_search_at - time.monotonic()
@@ -2045,12 +2098,15 @@ class DeepSearchBot:
                 pass
         finally:
             self.busy = False
+            self.start_cooldown(event)
 
     async def run_phrase_search(self, event: events.NewMessage.Event, phrase: str) -> None:
         if await self.reply_no_accounts(event):
             return
         if self.busy:
             await event.respond("⏳ Уже ищу, подождите.")
+            return
+        if await self.reply_cooldown(event):
             return
 
         remaining = self.next_search_at - time.monotonic()
@@ -2113,6 +2169,7 @@ class DeepSearchBot:
                 pass
         finally:
             self.busy = False
+            self.start_cooldown(event)
 
 
 async def main() -> None:
