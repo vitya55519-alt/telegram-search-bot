@@ -13,7 +13,7 @@ from io import BytesIO
 from typing import Optional
 
 from dotenv import load_dotenv
-from telethon import Button, TelegramClient, events, functions
+from telethon import Button, TelegramClient, events, functions, utils
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyNotFound, AuthKeyUnregisteredError,
     FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
@@ -30,6 +30,7 @@ from telethon.tl.types.auth import (
 )
 
 from accounts import create_client, load_accounts
+from monitor import ChatMonitor, parse_chat_refs
 from search_service import SearchRunner, PhraseSearchRunner, BulkSearchRunner, message_link
 from storage import Storage
 
@@ -66,7 +67,12 @@ NO_ACCESS = "Ваш ID: <code>{}</code>\nДоступ к поиску не вы�
 ADD_BUTTON = Button.inline("➕ Подключить аккаунт", b"login:start")
 MENU_BUTTONS = [
     [ADD_BUTTON, Button.inline("👥 Аккаунты", b"acc:list")],
+    [Button.inline("📡 Мониторинг слов", b"mon:menu")],
     [Button.inline("❓ Все команды", b"help")],
+]
+MONITOR_BUTTONS = [
+    [Button.inline("➕ Чаты в базу", b"mon:addchats"), Button.inline("➕ Слова", b"mon:addwords")],
+    [Button.inline("📋 База чатов", b"mon:chats"), Button.inline("📋 Слова", b"mon:words")],
 ]
 
 HELP_TEXT = (
@@ -80,6 +86,10 @@ HELP_TEXT = (
     "• <code>/words</code> — показать список слов\n"
     "• <code>/delword слово</code> — удалить слово\n"
     "• <code>/clearwords</code> — очистить список\n"
+    "• <code>/addchats ссылки</code> — добавить чаты в базу мониторинга (или .txt файл)\n"
+    "• <code>/chats</code> — база чатов\n"
+    "• <code>/delchat номер</code> — убрать чат из базы\n"
+    "• <code>/clearchats</code> — очистить базу чатов\n"
     "• <code>/bulk</code> — загрузить .txt со списком @username / телефон / ID (до 500)\n"
     "• <code>/addaccount</code> — подключить Telegram-аккаунт для поиска по его группам\n"
     "• <code>/accounts</code> — подключённые аккаунты\n"
@@ -137,8 +147,13 @@ class DeepSearchBot:
         self.env_account_id = None
         self.watch_words = self.storage.watch_words
         self.pending_logins = {}
+        self.pending_input = {}
         self.recent_alerts = {}
         self.watchdog_task = None
+        self.monitor = ChatMonitor(
+            self.storage, lambda: self.all_user_clients, self.alert_message, lambda: self.busy,
+        )
+        self.monitor_task = None
 
     @property
     def all_user_clients(self):
@@ -308,7 +323,9 @@ class DeepSearchBot:
 
         revoked = await self.connect_accounts()
         logger.info("Аккаунтов на связи: %s из %s", len(self.all_user_clients), len(self.clients))
-        logger.info("Слов для мониторинга: %s", len(self.watch_words))
+        logger.info(
+            "Слов для мониторинга: %s, чатов в базе: %s", len(self.watch_words), len(self.monitor.chats)
+        )
 
         self.bot.add_event_handler(self.cmd_start, events.NewMessage(pattern=r"^/start"))
         self.bot.add_event_handler(self.cmd_help, events.NewMessage(pattern=r"^/help"))
@@ -321,6 +338,10 @@ class DeepSearchBot:
         self.bot.add_event_handler(self.cmd_words, events.NewMessage(pattern=r"^/words$"))
         self.bot.add_event_handler(self.cmd_delword, events.NewMessage(pattern=r"^/delword(?:\s|$)"))
         self.bot.add_event_handler(self.cmd_clearwords, events.NewMessage(pattern=r"^/clearwords$"))
+        self.bot.add_event_handler(self.cmd_addchats, events.NewMessage(pattern=r"^/addchats(?:\s|$)"))
+        self.bot.add_event_handler(self.cmd_chats, events.NewMessage(pattern=r"^/chats$"))
+        self.bot.add_event_handler(self.cmd_delchat, events.NewMessage(pattern=r"^/delchat(?:\s|$)"))
+        self.bot.add_event_handler(self.cmd_clearchats, events.NewMessage(pattern=r"^/clearchats$"))
         self.bot.add_event_handler(self.cmd_bulk, events.NewMessage(pattern=r"^/bulk(?:\s|$)"))
         self.bot.add_event_handler(self.cmd_addaccount, events.NewMessage(pattern=r"^/addaccount$"))
         self.bot.add_event_handler(self.cmd_accounts, events.NewMessage(pattern=r"^/accounts$"))
@@ -342,6 +363,7 @@ class DeepSearchBot:
             )
 
         self.watchdog_task = asyncio.create_task(self.watchdog())
+        self.monitor_task = asyncio.create_task(self.monitor.run())
         logger.info("Готов к поиску")
         await self.bot.run_until_disconnected()
         raise RuntimeError("Соединение бота с Telegram потеряно")
@@ -397,13 +419,25 @@ class DeepSearchBot:
             return
         media = getattr(event.message, "media", None)
         is_contact = isinstance(media, MessageMediaContact)
-        if not text and not is_contact:
+        waiting = self.pending_input.get(event.sender_id)
+        has_file = bool(getattr(event.message, "document", None))
+        if not text and not is_contact and not (waiting and has_file):
             return
         if not self.is_admin(event):
             await self.deny(event)
             return
         if text.lower() in {"отмена", "отменить", "cancel"}:
+            if self.pending_input.pop(event.sender_id, None):
+                await event.respond("Отменено.")
+                return
             await self.cancel_login(event)
+            return
+        if waiting:
+            self.pending_input.pop(event.sender_id, None)
+            if waiting == "chats":
+                await self.add_chats(event, text)
+            else:
+                await self.add_words(event, text)
             return
         pending = self.pending_logins.get(event.sender_id)
         if pending:
@@ -635,31 +669,35 @@ class DeepSearchBot:
         except OSError:
             logger.exception("Ошибка сохранения списка слов")
 
+    async def read_text_document(self, event) -> Optional[str]:
+        """Текст прикреплённого .txt. "" — файла нет, None — ошибка (ответ уже отправлен)."""
+        document = getattr(event.message, "document", None)
+        if not document or not getattr(document, "mime_type", "").startswith("text/"):
+            return ""
+        if getattr(document, "size", 0) > 1024 * 1024:
+            await event.respond("Файл слишком большой. Максимум 1 МБ.")
+            return None
+        try:
+            buffer = BytesIO()
+            await event.message.download_media(file=buffer)
+            return buffer.getvalue().decode("utf-8", errors="replace")
+        except Exception as error:
+            logger.error("Ошибка чтения файла: %s", error)
+            await event.respond("Не удалось прочитать файл.")
+            return None
+
     async def cmd_addwords(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
             await self.deny(event)
             return
-        words = []
         parts = (event.message.text or "").split(maxsplit=1)
-        if len(parts) > 1:
-            words.extend(self.parse_words(parts[1]))
-        document = getattr(event.message, "document", None)
-        if document and getattr(document, "mime_type", "").startswith("text/"):
-            size = getattr(document, "size", 0)
-            if size > 1024 * 1024:
-                await event.respond("Файл слишком большой. Максимум 1 МБ.")
-                return
-            try:
-                buffer = BytesIO()
-                await event.message.download_media(file=buffer)
-                buffer.seek(0)
-                content = buffer.read().decode("utf-8", errors="replace")
-                words.extend(self.parse_words(content))
-            except Exception as error:
-                logger.error("Ошибка чтения файла: %s", error)
-                await event.respond("Не удалось прочитать файл.")
-                return
-        words = [w for w in words if w]
+        await self.add_words(event, parts[1] if len(parts) > 1 else "")
+
+    async def add_words(self, event, text: str) -> None:
+        content = await self.read_text_document(event)
+        if content is None:
+            return
+        words = [w for w in self.parse_words(text) + self.parse_words(content) if w]
         if not words:
             await event.respond(
                 "Не найдены слова.\n"
@@ -669,7 +707,7 @@ class DeepSearchBot:
             )
             return
         existing = set(self.watch_words)
-        added = [w for w in words if w not in existing]
+        added = [w for w in dict.fromkeys(words) if w not in existing]
         self.watch_words = sorted(set(self.watch_words) | set(words))
         await self.save_watch_words()
         await event.respond(
@@ -682,8 +720,13 @@ class DeepSearchBot:
         if not self.is_admin(event):
             await self.deny(event)
             return
+        await self.show_words(event)
+
+    async def show_words(self, event) -> None:
         if not self.watch_words:
-            await event.respond("Список слов пуст.")
+            await event.respond(
+                "Список слов пуст.", buttons=[[Button.inline("➕ Слова", b"mon:addwords")]]
+            )
             return
         header = f"📋 <b>Слова для мониторинга ({len(self.watch_words)}):</b>\n"
         blocks = [f"• <code>{html_escape(word)}</code>\n" for word in self.watch_words]
@@ -713,6 +756,146 @@ class DeepSearchBot:
         self.watch_words = []
         await self.save_watch_words()
         await event.respond("Список слов очищен.")
+
+    # ------------------------------------------------------- база чатов
+    def monitor_text(self) -> str:
+        chats, words = len(self.monitor.chats), len(self.watch_words)
+        lines = [
+            "📡 <b>Мониторинг слов</b>\n",
+            f"Слов: <b>{words}</b> · Чатов в базе: <b>{chats}</b>\n",
+            "Когда в чате из базы появляется сообщение со словом из списка, бот присылает его сюда "
+            "со ссылкой. Чаты, где ваш аккаунт состоит, — сразу; открытые чаты, где не состоит, — "
+            "в течение минуты, без вступления.",
+        ]
+        if not words:
+            lines.append("\n⚠️ Список слов пуст — пока бот ничего не присылает.")
+        if not chats:
+            lines.append("\nБаза пуста — сейчас бот следит за всеми группами подключённых аккаунтов.")
+        return "\n".join(lines)
+
+    async def show_monitor(self, event) -> None:
+        await event.respond(self.monitor_text(), parse_mode="html", buttons=MONITOR_BUTTONS)
+
+    async def ask_input(self, event, kind: str) -> None:
+        self.pending_input[event.sender_id] = kind
+        if kind == "chats":
+            text = (
+                "Пришлите ссылки на чаты — одну или списком, можно .txt файлом:\n"
+                "<code>https://t.me/chatname</code>, <code>@chatname</code>, "
+                "<code>t.me/+приглашение</code> (если аккаунт уже в чате).\n\n"
+                "Отмена — /cancel"
+            )
+        else:
+            text = (
+                "Пришлите слова — через пробел, запятую или с новой строки, можно .txt файлом.\n\n"
+                "Отмена — /cancel"
+            )
+        await event.respond(text, parse_mode="html")
+
+    async def add_chats(self, event, text: str) -> None:
+        content = await self.read_text_document(event)
+        if content is None:
+            return
+        refs = parse_chat_refs(f"{text}\n{content}")
+        if not refs:
+            await event.respond(
+                "Не нашёл ссылок на чаты. Пришлите так: <code>/addchats https://t.me/chatname @other</code>",
+                parse_mode="html",
+            )
+            return
+        if not self.all_user_clients:
+            await self.reply_no_accounts(event)
+            return
+        status = None
+        if len(refs) > 3:
+            status = await event.respond(f"Добавляю чаты: {len(refs)}…")
+        added, existing, failed = await self.monitor.add(refs)
+        lines = [f"Добавлено в базу: <b>{len(added)}</b>. Всего в базе: <b>{len(self.monitor.chats)}</b>."]
+        lines += [f"• {html_escape(title)}" for title in added[:20]]
+        if len(added) > 20:
+            lines.append(f"… и ещё {len(added) - 20}")
+        if existing:
+            lines.append(f"Уже были в базе: {len(existing)}.")
+        if failed:
+            lines.append(f"\nНе добавлены ({len(failed)}):")
+            lines += [f"• {html_escape(label)} — {html_escape(reason)}" for label, reason in failed[:20]]
+            if len(failed) > 20:
+                lines.append(f"… и ещё {len(failed) - 20}")
+        if not self.watch_words:
+            lines.append("\n⚠️ Список слов пуст — добавьте слова, иначе бот ничего не пришлёт.")
+        if status:
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        for part in self.split("", [line + "\n" for line in lines]):
+            await event.respond(part, parse_mode="html", link_preview=False)
+
+    async def cmd_addchats(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        parts = (event.message.text or "").split(maxsplit=1)
+        await self.add_chats(event, parts[1] if len(parts) > 1 else "")
+
+    async def show_chats(self, event) -> None:
+        chats = self.monitor.chats
+        if not chats:
+            await event.respond(
+                "База чатов пуста. Добавьте чаты кнопкой или так: "
+                "<code>/addchats https://t.me/chatname</code>",
+                parse_mode="html", buttons=[[Button.inline("➕ Чаты в базу", b"mon:addchats")]],
+            )
+            return
+        header = f"📋 <b>База чатов ({len(chats)}):</b>\n"
+        blocks = []
+        for number, chat in enumerate(chats, 1):
+            name = html_escape(chat.get("title") or str(chat["id"]))
+            if chat.get("username"):
+                name += f" — @{html_escape(chat['username'])}"
+            blocks.append(f"{number}. {name}\n")
+        blocks.append("\nУбрать чат: <code>/delchat номер</code>")
+        for part in self.split(header, blocks):
+            await event.respond(part, parse_mode="html", link_preview=False)
+
+    async def cmd_chats(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        await self.show_chats(event)
+
+    async def cmd_delchat(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        parts = (event.message.text or "").split(maxsplit=1)
+        target = parts[1].strip().lstrip("@").lower() if len(parts) > 1 else ""
+        chats = self.monitor.chats
+        index = None
+        if target.isdigit() and 1 <= int(target) <= len(chats):
+            index = int(target) - 1
+        else:
+            for number, chat in enumerate(chats):
+                if target and (chat.get("username") or "").lower() == target:
+                    index = number
+                    break
+        if index is None:
+            await event.respond(
+                "Напишите номер из списка <code>/chats</code>: <code>/delchat 1</code>", parse_mode="html"
+            )
+            return
+        removed = self.monitor.remove(index)
+        await event.respond(
+            f"Чат <b>{html_escape(removed.get('title') or str(removed['id']))}</b> убран из базы.",
+            parse_mode="html",
+        )
+
+    async def cmd_clearchats(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        count = self.monitor.clear()
+        await event.respond(f"База чатов очищена ({count}). Бот снова следит за всеми группами аккаунтов.")
 
     async def cmd_bulk(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
@@ -922,6 +1105,9 @@ class DeepSearchBot:
         if not self.is_admin(event):
             await self.deny(event)
             return
+        if self.pending_input.pop(event.sender_id, None):
+            await event.respond("Отменено.")
+            return
         await self.cancel_login(event)
 
     async def begin_login(self, event) -> None:
@@ -1041,6 +1227,18 @@ class DeepSearchBot:
         elif data == "help":
             await event.answer()
             await event.respond(HELP_TEXT, parse_mode="html")
+        elif data == "mon:menu":
+            await event.answer()
+            await self.show_monitor(event)
+        elif data in ("mon:addchats", "mon:addwords"):
+            await event.answer()
+            await self.ask_input(event, "chats" if data == "mon:addchats" else "words")
+        elif data == "mon:chats":
+            await event.answer()
+            await self.show_chats(event)
+        elif data == "mon:words":
+            await event.answer()
+            await self.show_words(event)
         elif data.startswith("acc:del:"):
             await self.delete_account_from_button(event, int(data.split(":")[2]))
         elif data == "login:cancel":
@@ -1282,46 +1480,66 @@ class DeepSearchBot:
         await event.respond(error or f"Аккаунт <b>{html_escape(name)}</b> отключён.", parse_mode="html")
 
     async def on_group_message(self, event: events.NewMessage.Event) -> None:
+        """Мгновенные сообщения из чатов, где состоит подключённый аккаунт."""
         if event.out or event.is_private or not self.watch_words:
             return
         chat_id = getattr(event, "chat_id", None)
         if chat_id is None:
             return
-        alert_key = (chat_id, event.message.id)
-        now = time.monotonic()
-        if self.recent_alerts.get(alert_key, 0) > now - 60:
+        base = self.monitor.ids
+        if base and chat_id not in base:
             return
-        self.recent_alerts[alert_key] = now
-        if len(self.recent_alerts) > 2000:
-            self.recent_alerts = {
-                k: v for k, v in self.recent_alerts.items() if now - v < 60
-            }
-
-        text = (event.message.text or "").strip()
-        if not text:
-            return
-        matched = self.match_words(text)
-        if not matched:
+        if not self.match_words(event.message.message or ""):
             return
         try:
             chat = await event.get_chat()
-            sender = await event.get_sender()
-            chat_name = getattr(chat, "title", None) or (fmt_user(chat) if chat else "неизвестно")
-            sender_name = fmt_user(sender) if sender else str(event.sender_id)
-            link = message_link(chat, event.message) if isinstance(chat, Channel) else None
-            alert = (
-                f"⚠️ <b>Слово из списка:</b> <code>{html_escape(matched)}</code>\n"
-                f"💬 <b>Чат:</b> {html_escape(chat_name)}\n"
-                f"👤 <b>Автор:</b> {html_escape(sender_name)} "
-                f"(ID: <code>{event.sender_id}</code>)\n"
-                f"🕐 <b>Время:</b> <code>{event.message.date.strftime('%d.%m.%Y %H:%M')}</code>\n\n"
-                f"{html_escape(text[:400])}{'…' if len(text) > 400 else ''}"
-            )
-            if link:
-                alert += f'\n\n<a href="{html_escape(link, quote=True)}">→ Перейти к сообщению</a>'
-            await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)
+            await self.alert_message(chat, event.message, chat_id=chat_id)
         except Exception:
             logger.exception("Ошибка мониторинга сообщения")
+
+    @staticmethod
+    def highlight(text: str, word: str) -> str:
+        escaped = html_escape(text)
+        pattern = r"(?i)(?<!\w)(" + re.escape(html_escape(word)) + r")(?!\w)"
+        return re.sub(pattern, r"<b>\1</b>", escaped)
+
+    async def alert_message(self, chat, message, chat_id: Optional[int] = None) -> bool:
+        """Присылает админу сообщение со словом из списка. True — уведомление отправлено."""
+        text = (getattr(message, "message", None) or "").strip()
+        if not text or not self.watch_words:
+            return False
+        matched = self.match_words(text)
+        if not matched:
+            return False
+        chat_id = chat_id if chat_id is not None else utils.get_peer_id(chat)
+        alert_key = (chat_id, message.id)
+        now = time.monotonic()
+        if self.recent_alerts.get(alert_key, 0) > now - 600:
+            return False
+        self.recent_alerts[alert_key] = now
+        if len(self.recent_alerts) > 2000:
+            self.recent_alerts = {k: v for k, v in self.recent_alerts.items() if now - v < 600}
+        try:
+            sender = await message.get_sender()
+        except Exception:
+            sender = None
+        sender_id = getattr(message, "sender_id", None)
+        chat_name = getattr(chat, "title", None) or (fmt_user(chat) if chat else "неизвестно")
+        sender_name = fmt_user(sender) if sender else str(sender_id or "—")
+        link = message_link(chat, message) if isinstance(chat, Channel) else None
+        short = text[:600] + ("…" if len(text) > 600 else "")
+        alert = (
+            f"⚠️ <b>Слово из списка:</b> <code>{html_escape(matched)}</code>\n"
+            f"💬 <b>Чат:</b> {html_escape(chat_name)}\n"
+            f"👤 <b>Автор:</b> {html_escape(sender_name)}"
+            + (f" (ID: <code>{sender_id}</code>)" if sender_id else "") + "\n"
+            f"🕐 <b>Время:</b> <code>{message.date.strftime('%d.%m.%Y %H:%M')}</code>\n\n"
+            f"{self.highlight(short, matched)}"
+        )
+        if link:
+            alert += f'\n\n<a href="{html_escape(link, quote=True)}">→ Перейти к сообщению</a>'
+        await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)
+        return True
 
     # ------------------------------------------------------------ оформление
     def format_results(self, result: dict, per_chat: int = 100) -> list[str]:
