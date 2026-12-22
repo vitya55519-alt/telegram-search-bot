@@ -53,6 +53,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.bot.watch_words = []
         self.bot.pending_logins = {}
         self.bot.pending_input = {}
+        self.bot.search_cooldowns = {}
         self.bot.recent_alerts = {}
         self.bot.sense = SenseFilter(api_key="")
         self.bot.monitor = ChatMonitor(
@@ -106,10 +107,11 @@ class BotTests(BotTestCase):
         self.bot.run_search.assert_not_awaited()
         self.assertFalse(self.bot.is_admin(self.event))
 
-    async def test_unauthorized_user(self):
+    async def test_unauthorized_user_when_public_search_is_off(self):
         self.event.sender_id = 22
         self.bot.run_search = AsyncMock()
-        await self.bot.cmd_any(self.event)
+        with patch("bot.PUBLIC_SEARCH", False):
+            await self.bot.cmd_any(self.event)
         self.bot.run_search.assert_not_awaited()
         self.assertIn("Доступ к поиску не выдан", self.event.respond.call_args.args[0])
 
@@ -673,3 +675,88 @@ class RuleTests(BotTestCase):
         self.assertIn("нет ключа NANOGPT_API_KEY", text)
         self.bot.sense = SenseFilter(api_key="key")
         self.assertIn("ИИ-проверка включена (deepseek-chat)", self.bot.monitor_text())
+
+
+class PublicAccessTests(BotTestCase):
+    def setUp(self):
+        super().setUp()
+        self.event.sender_id = 22
+
+    async def test_stranger_start_gets_only_the_greeting(self):
+        await self.bot.cmd_start(self.event)
+        call = self.event.respond.call_args
+        text = html.parse(call.args[0])[0]
+        self.assertIn("Пришлите одно из", text)
+        self.assertIn("/web фраза", text)
+        self.assertNotIn("buttons", call.kwargs)
+        self.assertNotIn("Подключено аккаунтов", text)
+
+    async def test_stranger_text_runs_search(self):
+        self.bot.run_search = AsyncMock()
+        self.event.message = SimpleNamespace(text="@someone", media=None)
+        await self.bot.cmd_any(self.event)
+        self.bot.run_search.assert_awaited_once_with(self.event, "@someone")
+
+    async def test_stranger_web_and_search_commands_work(self):
+        self.bot.run_phrase_search = AsyncMock()
+        self.bot.run_search = AsyncMock()
+        self.event.message = SimpleNamespace(text="/web ручка паркер", media=None)
+        await self.bot.cmd_web(self.event)
+        self.bot.run_phrase_search.assert_awaited_once_with(self.event, "ручка паркер")
+        self.event.message = SimpleNamespace(text="/search @someone", media=None)
+        await self.bot.cmd_search(self.event)
+        self.bot.run_search.assert_awaited_once_with(self.event, "@someone")
+
+    async def test_admin_features_answer_strangers_with_the_greeting(self):
+        self.event.message = SimpleNamespace(text="/addwords аккаунт", media=None, document=None)
+        await self.bot.cmd_addwords(self.event)
+        await self.bot.cmd_accounts(self.event)
+        await self.bot.cmd_help(self.event)
+        await self.bot.cmd_bulk(self.event)
+        self.assertEqual(self.bot.watch_words, [])
+        self.assertTrue(all("Пришлите одно из" in text for text in self.responses()))
+        self.assertEqual(len(self.responses()), 4)
+        callback = SimpleNamespace(sender_id=22, is_private=True, data=b"login:start", answer=AsyncMock())
+        self.bot.begin_login = AsyncMock()
+        await self.bot.on_callback(callback)
+        self.bot.begin_login.assert_not_awaited()
+        callback.answer.assert_awaited_once_with("Доступ не выдан.", alert=True)
+
+    async def test_stranger_contact_does_not_start_login(self):
+        self.bot.run_search = AsyncMock()
+        self.bot._handle_login_phone = AsyncMock()
+        self.event.message = SimpleNamespace(
+            text="", media=types.MessageMediaContact("79990000000", "A", "B", "", 22),
+        )
+        await self.bot.cmd_any(self.event)
+        self.bot._handle_login_phone.assert_not_awaited()
+        self.bot.run_search.assert_not_awaited()
+        self.assertIn("Пришлите одно из", self.responses()[-1])
+
+    async def test_groups_get_no_reply(self):
+        self.event.is_private = False
+        self.bot.run_search = AsyncMock()
+        await self.bot.cmd_any(self.event)
+        await self.bot.cmd_start(self.event)
+        await self.bot.cmd_search(self.event)
+        self.bot.run_search.assert_not_awaited()
+        self.event.respond.assert_not_awaited()
+
+    async def test_stranger_waits_between_searches_admin_does_not(self):
+        self.bot.resolve_user = AsyncMock(return_value=None)
+        await self.bot.run_search(self.event, "@nobody")
+        self.assertEqual(self.bot.resolve_user.await_count, 1)
+        await self.bot.run_search(self.event, "@nobody")
+        self.assertEqual(self.bot.resolve_user.await_count, 1)
+        self.assertIn("Следующий поиск можно через", self.responses()[-1])
+        self.event.sender_id = 1
+        await self.bot.run_search(self.event, "@nobody")
+        await self.bot.run_search(self.event, "@nobody")
+        self.assertEqual(self.bot.resolve_user.await_count, 3)
+
+    async def test_stranger_without_accounts_gets_no_connect_button(self):
+        self.bot.clients = {}
+        await self.bot.run_search(self.event, "@someone")
+        call = self.event.respond.call_args
+        self.assertEqual(call.args[0], "Поиск временно недоступен. Попробуйте позже.")
+        self.assertNotIn("buttons", call.kwargs)
