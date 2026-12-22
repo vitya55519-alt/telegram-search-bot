@@ -145,6 +145,19 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.on_message.assert_not_awaited()
         self.assertEqual(self.client.calls.count(("entity", "market")), 1)
 
+    async def test_broadcast_channel_in_base_is_not_polled_for_posts(self):
+        news = types.Channel(
+            id=25, access_hash=25, title="News", photo=types.ChatPhotoEmpty(), date=None,
+            username="newsfeed", broadcast=True, left=True,
+        )
+        key = utils.get_peer_id(news)
+        self.client.entities["newsfeed"] = news
+        self.storage.set_monitor_chats([{"id": key, "title": "News", "username": "newsfeed", "last_id": 5}])
+        self.client.history[key] = [msg(6, "продам ручку")]
+        self.assertEqual(await self.monitor.poll_once(), 0)
+        self.on_message.assert_not_awaited()
+        self.assertNotIn(("history", key, 5), self.client.calls)
+
     async def test_first_poll_without_last_id_only_sets_baseline(self):
         public = chat(21, "fresh")
         key = utils.get_peer_id(public)

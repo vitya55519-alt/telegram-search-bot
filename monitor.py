@@ -28,6 +28,8 @@ CLOSED_POLL_SECONDS = 600
 CLOSED_POSTS = 3
 DISCOVERY_SECONDS = 6 * 3600
 MAX_DISCUSSION_CHANNELS = 300
+# Посты каналов не присылаются — только сообщения людей в группах и комментарии. 1 — присылать и посты.
+MONITOR_POSTS = os.getenv("MONITOR_POSTS", "0").strip() == "1"
 
 LINK = re.compile(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(.+)$", re.I)
 USERNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
@@ -222,6 +224,8 @@ class ChatMonitor:
                     if self.remember(client, entity):
                         continue
                     await asyncio.sleep(POLL_GAP)
+                if getattr(entity, "broadcast", False) and not MONITOR_POSTS:
+                    continue  # канал: его посты не нужны, комментарии читает poll_discussions
                 if last_id:
                     messages = await client.get_messages(
                         entity, min_id=last_id, reverse=True, limit=POLL_BATCH
@@ -312,6 +316,10 @@ class ChatMonitor:
         self.discussions = found
         logger.info("Комментарии: каналов %s, обсуждений без вступления %s", channels, len(found))
         return True
+
+    def rediscover(self) -> None:
+        """Найти обсуждения заново на следующем круге — например, после подключения аккаунта."""
+        self.discovered_at = 0
 
     @staticmethod
     def is_channel_copy(message) -> bool:
