@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import os
 import re
 import time
 from urllib.error import URLError
@@ -13,10 +14,13 @@ from telethon.errors import (
 )
 
 logger = logging.getLogger(__name__)
-# Короткие флуд-лимиты Telegram (обычно 3–30 с) пережидаем и продолжаем поиск.
-FLOOD_PAUSE_MAX = 60
-# Но суммарно ждём не больше 4 минут за поиск, чтобы уложиться в 10 минут.
+# Флуд-лимиты Telegram (обычно 3–30 с) пережидаем и продолжаем поиск, если пауза не длиннее этого.
+FLOOD_PAUSE_MAX = int(os.getenv("FLOOD_WAIT_MAX", "120"))
+# Поиск без общего срока (по фразе, массовый) ждёт суммарно не больше 4 минут.
+# Глубокий поиск ждёт, пока пауза помещается в его срок SEARCH_SECONDS.
 FLOOD_PAUSE_TOTAL = 240
+# Если один и тот же запрос упирается в лимит столько раз подряд — Telegram просит остановиться.
+FLOOD_RETRIES = 5
 # Закрытое обсуждение читаем через комментарии к последним постам канала.
 COMMENT_POSTS = 20
 COMMENTS_PER_POST = 500
@@ -24,7 +28,8 @@ COMMENTS_PER_POST = 500
 SCAN_WORKERS = 4
 # Обсуждения ищем у всех каналов из подписок, а у найденных вне подписок — у первых N.
 EXTERNAL_DISCUSSIONS = 40
-SEARCH_SECONDS = 600
+SEARCH_SECONDS = int(os.getenv("SEARCH_SECONDS", "600"))
+clock = time.monotonic
 PUBLIC_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/([0-9]+))?/?")
 RESERVED = {"joinchat", "share", "proxy", "socks", "addstickers", "addemoji", "invoice"}
 
@@ -110,6 +115,12 @@ class BaseRunner:
         self.last_progress = 0
         self.paused = 0
         self.elapsed = 0
+        self.deadline = None
+        self.pause_until = 0.0
+
+    @staticmethod
+    def minutes(seconds):
+        return f"{max(seconds, 60) // 60} мин"
 
     def note(self, text):
         if text not in self.notes:
@@ -122,24 +133,56 @@ class BaseRunner:
         await self.progress(text)
 
     async def pause(self, error):
-        """Пережидает короткий флуд-лимит. False — лимит длинный, поиск надо остановить."""
+        """Пережидает флуд-лимит. False — лимит не переждать, поиск надо остановить.
+
+        Пауза общая для всех параллельных проверок: пока один поток ждёт, остальные
+        не шлют запросы, а одновременные лимиты считаются по реальному времени, а не суммой.
+        """
         seconds = max(int(error.seconds), 0)
-        if seconds > FLOOD_PAUSE_MAX or self.paused + seconds + 1 > FLOOD_PAUSE_TOTAL:
+        now = clock()
+        end = now + seconds + 1
+        added = max(0.0, end - max(now, self.pause_until))
+        if seconds > FLOOD_PAUSE_MAX:
+            reason = f"Telegram остановил запросы на {seconds} с. Показана уже найденная часть."
+        elif self.deadline is not None and end > self.deadline:
+            reason = (
+                f"Telegram попросил подождать {seconds} с — это уже не помещается в "
+                f"{self.minutes(SEARCH_SECONDS)} поиска. Показана уже найденная часть."
+            )
+        elif self.deadline is None and self.paused + added > FLOOD_PAUSE_TOTAL:
+            reason = f"Telegram остановил запросы на {seconds} с. Показана уже найденная часть."
+        else:
+            reason = None
+        if reason:
             self.retry_after = max(self.retry_after, seconds)
-            self.note(f"Telegram остановил запросы на {seconds} с. Показана уже найденная часть.")
+            self.note(reason)
             return False
-        self.paused += seconds + 1
+        self.paused += added
+        self.pause_until = max(self.pause_until, end)
         self.last_progress = 0
         await self.notify(f"Telegram попросил подождать {seconds} с — жду и продолжаю…")
-        await asyncio.sleep(seconds + 1)
+        await asyncio.sleep(end - now)
         return True
 
+    async def wait_pause(self):
+        """Не шлёт запросы, пока идёт общая пауза из-за флуд-лимита."""
+        wait = self.pause_until - clock()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
     async def call(self, make, timeout):
-        """Выполняет запрос, пережидая короткие флуд-лимиты; длинный пробрасывает."""
+        """Выполняет запрос, пережидая флуд-лимиты; непереждаемый пробрасывает."""
+        attempts = 0
         while True:
+            await self.wait_pause()
             try:
                 return await asyncio.wait_for(make(), timeout=timeout)
             except FloodWaitError as error:
+                attempts += 1
+                if attempts > FLOOD_RETRIES:
+                    self.retry_after = max(self.retry_after, int(error.seconds))
+                    self.note("Telegram раз за разом ограничивает запросы. Показана уже найденная часть.")
+                    raise
                 if not await self.pause(error):
                     raise
 
@@ -150,8 +193,8 @@ class BaseRunner:
 
         async def worker():
             while not state["stop"] and state["next"] < len(queue):
-                if deadline is not None and time.monotonic() > deadline:
-                    self.note("Достигнут предел 10 минут; показана уже найденная часть.")
+                if deadline is not None and clock() > deadline:
+                    self.note(f"Достигнут предел {self.minutes(SEARCH_SECONDS)}; показана уже найденная часть.")
                     state["stop"] = True
                     break
                 index = state["next"]
@@ -515,7 +558,8 @@ class SearchRunner(BaseRunner):
     async def scan_one(self, key, chat):
         """Проверяет один чат. True — длинный лимит Telegram, поиск надо остановить."""
         try:
-            await self.call(lambda: self.scan_chat(chat), 30)
+            # 100 сообщений — один запрос; на большой предел даём больше времени.
+            await self.call(lambda: self.scan_chat(chat), max(30, self.per_chat // 40))
             self.checked += 1
             self.external_checked += int(key not in self.joined)
         except FloodWaitError:
@@ -532,8 +576,9 @@ class SearchRunner(BaseRunner):
         return False
 
     async def run(self):
-        started = time.monotonic()
+        started = clock()
         deadline = started + SEARCH_SECONDS
+        self.deadline = deadline
         try:
             async with asyncio.timeout(SEARCH_SECONDS + 60):
                 try:
@@ -558,8 +603,8 @@ class SearchRunner(BaseRunner):
 
                 await self.parallel(items, handle, deadline=deadline)
         except asyncio.TimeoutError:
-            self.note("Достигнут предел 10 минут; показана уже найденная часть.")
-        self.elapsed = int(time.monotonic() - started)
+            self.note(f"Достигнут предел {self.minutes(SEARCH_SECONDS)}; показана уже найденная часть.")
+        self.elapsed = int(clock() - started)
         if self.skipped:
             self.note(f"Не удалось проверить групп: {self.skipped}.")
         if self.closed:
