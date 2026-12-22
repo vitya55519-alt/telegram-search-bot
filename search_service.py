@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 FLOOD_PAUSE_MAX = 60
 # Но суммарно ждём не больше 4 минут за поиск, чтобы уложиться в 10 минут.
 FLOOD_PAUSE_TOTAL = 240
+# Закрытое обсуждение читаем через комментарии к последним постам канала.
+COMMENT_POSTS = 20
+COMMENTS_PER_POST = 500
 PUBLIC_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/([0-9]+))?/?")
 RESERVED = {"joinchat", "share", "proxy", "socks", "addstickers", "addemoji", "invoice"}
 
@@ -301,7 +304,9 @@ class SearchRunner(BaseRunner):
                 linked_id = full.full_chat.linked_chat_id
                 for linked in full.chats:
                     if linked.id == linked_id:
-                        self.add_chat(linked, "discussion", followed=followed)
+                        found = self.add_chat(linked, "discussion", followed=followed)
+                        if found is not None:
+                            found.setdefault("parent", entity)
 
     async def public_posts(self):
         query = f"@{self.user.username}"
@@ -408,6 +413,40 @@ class SearchRunner(BaseRunner):
         if count > self.per_chat:
             chat["limited"] = True
 
+    async def scan_comments(self, chat):
+        """Читает комментарии к последним постам канала — так видно закрытое обсуждение без вступления."""
+        channel = chat["parent"]
+        posts = [
+            post async for post in self.client.iter_messages(channel, limit=COMMENT_POSTS)
+            if getattr(getattr(post, "replies", None), "replies", 0)
+        ]
+        for post in posts:
+            async for message in self.client.iter_messages(
+                channel, reply_to=post.id, limit=COMMENTS_PER_POST,
+            ):
+                if not isinstance(message, types.Message):
+                    continue
+                if not (is_authored(message, self.user.id) or is_mention(message, self.user)):
+                    continue
+                self.remember(chat, message)
+                key = (utils.get_peer_id(chat["entity"]), message.id)
+                item = chat["messages"].get(message.id) or self.mentions.get(key)
+                if item is not None and channel.username:
+                    item["link"] = f"https://t.me/{channel.username}/{post.id}?comment={message.id}"
+
+    async def scan_closed_discussion(self, key, chat):
+        """True — можно продолжать, False — длинный лимит Telegram, поиск останавливается."""
+        self.closed.append(chat["name"])
+        try:
+            await self.call(lambda: self.scan_comments(chat), 120)
+            self.checked += 1
+            self.external_checked += int(key not in self.joined)
+        except FloodWaitError:
+            return False
+        except (RPCError, ValueError, asyncio.TimeoutError) as error:
+            logger.info("Комментарии канала: %s", type(error).__name__)
+        return True
+
     def result(self):
         found = []
         for key, chat in self.chats.items():
@@ -445,6 +484,7 @@ class SearchRunner(BaseRunner):
                 if len(items) > self.max_chats:
                     self.note(f"За один поиск проверяется не более {self.max_chats} групп; охват неполный.")
                 for index, (key, chat) in enumerate(items[:self.max_chats], 1):
+                    stop = False
                     await self.notify(
                         f"Проверяю группы: {index}/{min(len(items), self.max_chats)}. "
                         f"Найдено сообщений: {sum(len(c['messages']) for c in self.chats.values())}."
@@ -456,14 +496,16 @@ class SearchRunner(BaseRunner):
                     except FloodWaitError:
                         break
                     except ChannelPrivateError:
-                        if chat.get("followed") and key not in self.joined:
-                            self.closed.append(chat["name"])
+                        logger.info("Проверка группы: ChannelPrivateError")
+                        if chat.get("followed") and chat.get("parent") is not None:
+                            stop = not await self.scan_closed_discussion(key, chat)
                         else:
                             self.skipped += 1
-                        logger.info("Проверка группы: ChannelPrivateError")
                     except (RPCError, ValueError, asyncio.TimeoutError) as error:
                         self.skipped += 1
                         logger.info("Проверка группы: %s", type(error).__name__)
+                    if stop:
+                        break
                     await asyncio.sleep(0.2)
         except asyncio.TimeoutError:
             self.note("Достигнут предел 10 минут; показана уже найденная часть.")
@@ -473,7 +515,9 @@ class SearchRunner(BaseRunner):
             names = ", ".join(self.closed[:3]) + ("…" if len(self.closed) > 3 else "")
             self.note(
                 f"Закрытые обсуждения каналов из подписок: {len(self.closed)} ({names}). "
-                "Вступите в группу обсуждения, чтобы бот искал там."
+                "Закрытые обсуждения каналов из подписок: {len(self.closed)} ({names}). "
+                f"Там проверены комментарии к последним {COMMENT_POSTS} постам. "
+                "Вступите в группу обсуждения, чтобы бот искал по всей истории."
             )
         result = self.result()
         logger.info(

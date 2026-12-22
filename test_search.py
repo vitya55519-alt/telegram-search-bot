@@ -83,6 +83,7 @@ class FakeClient:
         self.entity_calls = []
         self.message_calls = []
         self.fail_once = {}
+        self.replies = {}
         self.defaults = {
             CHECK: quota(), POSTS: page(), CONTACTS: contacts(),
             PROFILE: SimpleNamespace(
@@ -126,6 +127,10 @@ class FakeClient:
         key = utils.get_peer_id(entity)
 
         async def iterate():
+            if kwargs.get("reply_to") is not None:
+                for item in self.replies.get((key, kwargs["reply_to"]), [])[:kwargs["limit"]]:
+                    yield item
+                return
             once = self.fail_once.pop(key, None)
             if once is not None:
                 raise once
@@ -537,8 +542,19 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
             full_chat=SimpleNamespace(linked_chat_id=discussion.id), chats=[followed, discussion],
         ))
         self.client.fail_once[utils.get_peer_id(discussion)] = ChannelPrivateError(request=None)
+        post = message(followed, 50, sender=None, text="пост",
+                       replies=types.MessageReplies(replies=2, replies_pts=1))
+        quiet = message(followed, 51, sender=None, text="пост без комментариев")
+        self.history(followed, quiet, post)
+        self.client.replies[(utils.get_peer_id(followed), 50)] = [
+            message(discussion, 7, text="мой комментарий"),
+            message(discussion, 8, sender=99, text="чужой"),
+        ]
         result = await self.runner.run()
         self.assertEqual(result["skipped"], 0)
+        self.assertEqual(result["total_messages"], 1)
+        self.assertEqual(result["chats"][0]["messages"][0]["link"],
+                         "https://t.me/my_channel/50?comment=7")
         self.assertTrue(any("Вступите" in note and discussion.title in note for note in result["notes"]))
 
     async def test_exhausted_nonfree_quota_never_searches_or_pays_but_other_sources_continue(self):
