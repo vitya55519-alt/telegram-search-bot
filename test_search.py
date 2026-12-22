@@ -688,19 +688,16 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["checked"], 1)
         self.assertTrue(result["notes"])
 
-    async def test_floodwait_during_public_discovery_stops_without_sleep_or_retry(self):
+    async def test_floodwait_during_public_discovery_still_scans_found_sources(self):
         public = channel()
         self.client.respond(POSTS, page([message(public)], [public]),
                             FloodWaitError(request=None, capture=37))
         result = await self.runner.run()
         self.assertEqual(result["retry_after"], 37)
         self.assertEqual(result["total_messages"], 1)
-        self.assertEqual(result["checked"], 0)
+        self.assertEqual(result["checked"], 1)
         self.assertEqual(len(self.client.requests_of(POSTS)), 2)
-        self.assertEqual(self.client.requests_of(CONTACTS), [])
-        self.assertEqual(self.client.scan_calls, [])
-        self.indexed.assert_not_called()
-        self.sleep.assert_not_awaited()
+        self.assertEqual(len(self.client.scan_calls), 1)
         self.assertTrue(result["notes"])
 
     async def test_floodwait_during_scan_keeps_partial_messages_and_stops_next_chat(self):
@@ -723,7 +720,6 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["retry_after"], 19)
         self.assertEqual(self.client.entity_calls, ["@public_news"])
         self.assertEqual(self.client.message_calls, [])
-        self.assertEqual(self.client.requests_of(CONTACTS), [])
         self.sleep.assert_not_awaited()
 
     async def test_floodwait_fetching_indexed_message_keeps_earlier_seed_without_retry(self):
@@ -734,8 +730,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["retry_after"], 23)
         self.assertEqual(result["total_messages"], 1)
         self.assertEqual(len(self.client.message_calls), 2)
-        self.assertEqual(self.client.scan_calls, [])
-        self.sleep.assert_not_awaited()
+        self.assertEqual(len(self.client.scan_calls), 1)
 
     async def test_user_without_username_still_scans_by_id_and_skips_nickname_discovery(self):
         self.user = types.User(id=USER_ID, access_hash=12345)

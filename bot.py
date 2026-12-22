@@ -6,23 +6,37 @@ import asyncio
 import logging
 import os
 import re
+import sys
 import time
 from html import escape as html_escape
 from io import BytesIO
 from typing import Optional
 
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, functions, utils
-from telethon.errors import FloodWaitError, RPCError, SessionPasswordNeededError
+from telethon import Button, TelegramClient, events, functions
+from telethon.errors import (
+    AuthKeyDuplicatedError, AuthKeyNotFound, AuthKeyUnregisteredError,
+    FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
+    PhoneCodeInvalidError, PhoneNumberBannedError, PhoneNumberInvalidError,
+    RPCError, SessionPasswordNeededError, SessionRevokedError,
+    UserDeactivatedBanError, UserDeactivatedError,
+)
 from telethon.sessions import StringSession
-from telethon.tl.types import Channel, User
+from telethon.tl.types import Channel, MessageMediaContact, User
+from telethon.tl.types.auth import (
+    SentCodeTypeApp, SentCodeTypeCall, SentCodeTypeEmailCode,
+    SentCodeTypeFlashCall, SentCodeTypeFragmentSms, SentCodeTypeMissedCall,
+    SentCodeTypeSetUpEmailRequired,
+)
 
-from accounts import create_client, load_accounts, save_account, delete_account
+from accounts import create_client, load_accounts
 from search_service import SearchRunner, PhraseSearchRunner, BulkSearchRunner, message_link
+from storage import Storage
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
+    stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
 
@@ -36,9 +50,24 @@ USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "")
 MAX_PER_CHAT = int(os.getenv("MAX_PER_CHAT", "300"))
 MAX_CHATS = int(os.getenv("MAX_CHATS", "300"))
 BULK_SCAN_LIMIT = int(os.getenv("BULK_SCAN_LIMIT", "5000"))
+WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "30"))
+LOGIN_TTL = 600
 
 if not all([API_ID, API_HASH, BOT_TOKEN, ADMIN_ID]):
     raise ValueError("Заполните API_ID, API_HASH, BOT_TOKEN и ADMIN_ID!")
+
+# Ошибки, после которых сессия аккаунта больше не действует.
+AUTH_ERRORS = (
+    AuthKeyUnregisteredError, AuthKeyDuplicatedError, AuthKeyNotFound,
+    SessionRevokedError, UserDeactivatedError, UserDeactivatedBanError,
+)
+
+NO_ACCESS = "Ваш ID: <code>{}</code>\nДоступ к поиску не выдан."
+ADD_BUTTON = Button.inline("➕ Подключить аккаунт", b"login:start")
+MENU_BUTTONS = [
+    [ADD_BUTTON, Button.inline("👥 Аккаунты", b"acc:list")],
+    [Button.inline("❓ Все команды", b"help")],
+]
 
 HELP_TEXT = (
     "Отправьте одно из значений:\n"
@@ -52,10 +81,39 @@ HELP_TEXT = (
     "• <code>/delword слово</code> — удалить слово\n"
     "• <code>/clearwords</code> — очистить список\n"
     "• <code>/bulk</code> — загрузить .txt со списком @username / телефон / ID (до 500)\n"
-    "• <code>/addaccount</code> — добавить Telegram-аккаунт для поиска по его группам\n"
-    "• <code>/accounts</code> — список подключённых аккаунтов\n"
-    "• <code>/delaccount номер</code> — удалить аккаунт из списка"
+    "• <code>/addaccount</code> — подключить Telegram-аккаунт для поиска по его группам\n"
+    "• <code>/accounts</code> — подключённые аккаунты\n"
+    "• <code>/delaccount номер</code> — отключить аккаунт\n"
+    "• <code>/cancel</code> — отменить подключение аккаунта"
 )
+
+
+def normalize_phone(text: str) -> Optional[str]:
+    digits = re.sub(r"\D", "", text or "")
+    if len(digits) == 11 and digits.startswith("8") and not text.strip().startswith("+"):
+        digits = "7" + digits[1:]
+    if not 10 <= len(digits) <= 15:
+        return None
+    return "+" + digits
+
+
+def code_destination(sent_type) -> str:
+    if isinstance(sent_type, SentCodeTypeApp):
+        return "в Telegram — в чат «Telegram» на этом аккаунте"
+    if isinstance(sent_type, (SentCodeTypeCall, SentCodeTypeFlashCall, SentCodeTypeMissedCall)):
+        return "звонком на этот номер"
+    if isinstance(sent_type, SentCodeTypeEmailCode):
+        return "на почту, привязанную к аккаунту"
+    if isinstance(sent_type, SentCodeTypeFragmentSms):
+        return "в Fragment"
+    return "по SMS"
+
+
+async def safe_disconnect(client) -> None:
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
 
 
 def fmt_user(user: User) -> str:
@@ -68,71 +126,193 @@ def fmt_user(user: User) -> str:
 
 
 class DeepSearchBot:
-    def __init__(self) -> None:
-        if not USER_SESSION_STRING:
-            raise ValueError("Добавьте USER_SESSION_STRING в закрытые переменные Railway.")
-        self.user = TelegramClient(
-            StringSession(USER_SESSION_STRING), API_ID, API_HASH,
-            flood_sleep_threshold=0, request_retries=0,
-        )
+    def __init__(self, storage: Optional[Storage] = None) -> None:
+        self.storage = storage or Storage()
         self.bot = TelegramClient(StringSession(), API_ID, API_HASH)
         self.busy = False
         self.next_search_at = 0
         self.owner_ids = {ADMIN_ID}
-        self.scanner_id = None
-        self.watch_words = []
-        self.extra_clients = {}
+        self.clients: dict[int, TelegramClient] = {}
+        self.names: dict[int, str] = {}
+        self.env_account_id = None
+        self.watch_words = self.storage.watch_words
         self.pending_logins = {}
         self.recent_alerts = {}
+        self.watchdog_task = None
 
     @property
     def all_user_clients(self):
-        return [self.user] + list(self.extra_clients.values())
+        return [client for client in self.clients.values() if client.is_connected()]
 
-    async def start_extra_accounts(self):
-        accounts = await load_accounts(self.user)
-        for data in accounts:
-            try:
-                client = create_client(data["session"], API_ID, API_HASH)
-                await client.connect()
-                if not await client.is_user_authorized():
-                    logger.warning("Доп. аккаунт %s не авторизован, пропускаем", data.get("id"))
-                    await client.disconnect()
-                    continue
-                me = await client.get_me()
-                self.extra_clients[me.id] = client
+    # ------------------------------------------------------------- аккаунты
+    def attach(self, client: TelegramClient, me: User) -> None:
+        self.clients[me.id] = client
+        self.names[me.id] = fmt_user(me)
+        self.owner_ids.add(me.id)
+        client.add_event_handler(self.on_group_message, events.NewMessage(incoming=True))
+
+    async def open_account(self, session: str):
+        """Подключает сохранённую сессию. Возвращает (client, me, revoked)."""
+        client = create_client(session, API_ID, API_HASH)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await safe_disconnect(client)
+                return None, None, True
+            me = await client.get_me()
+            return client, me, False
+        except AUTH_ERRORS:
+            await safe_disconnect(client)
+            return None, None, True
+        except Exception as error:
+            logger.warning("Не удалось подключить аккаунт: %r", error)
+            return client, None, False
+
+    async def connect_accounts(self) -> list[str]:
+        """Подключает аккаунты из хранилища и USER_SESSION_STRING. Возвращает список отключённых."""
+        revoked = []
+        for data in self.storage.accounts:
+            account_id = data.get("id")
+            name = data.get("name") or data.get("username") or str(account_id)
+            client, me, is_revoked = await self.open_account(data.get("session", ""))
+            if is_revoked:
+                logger.warning("Сессия аккаунта %s завершена, удаляю", name)
+                self.storage.remove_account(account_id)
+                revoked.append(name)
+                continue
+            if me is None:
+                # Нет сети — оставляем клиент, сторож переподключит его.
+                self.clients[account_id] = client
+                self.names[account_id] = name
+                self.owner_ids.add(account_id)
                 client.add_event_handler(self.on_group_message, events.NewMessage(incoming=True))
-                logger.info("Дополнительный аккаунт подключён: %s", fmt_user(me))
+                continue
+            self.attach(client, me)
+            logger.info("Аккаунт подключён: %s", fmt_user(me))
+
+        if USER_SESSION_STRING:
+            client, me, is_revoked = await self.open_account(USER_SESSION_STRING)
+            if me is None:
+                if client:
+                    await safe_disconnect(client)
+                logger.warning(
+                    "USER_SESSION_STRING %s — пропускаю. Подключите аккаунт через бота.",
+                    "отозван" if is_revoked else "не подключился",
+                )
+            else:
+                if not self.storage.migrated:
+                    await self.migrate_legacy(client)
+                if me.id in self.clients:
+                    await safe_disconnect(client)
+                else:
+                    self.env_account_id = me.id
+                    self.attach(client, me)
+                    logger.info("Аккаунт из USER_SESSION_STRING: %s", fmt_user(me))
+        return revoked
+
+    async def migrate_legacy(self, client: TelegramClient) -> None:
+        """Переносит аккаунты и слова из «Избранного» старого сканера в хранилище."""
+        try:
+            known = {a.get("id") for a in self.storage.accounts}
+            for data in await load_accounts(client):
+                if data.get("id") in known:
+                    continue
+                self.storage.upsert_account({
+                    "id": data["id"], "username": data.get("username", ""),
+                    "name": "@" + data["username"] if data.get("username") else str(data["id"]),
+                    "session": data["session"],
+                })
+                extra, me, _ = await self.open_account(data["session"])
+                if me and me.id not in self.clients:
+                    self.attach(extra, me)
+                    logger.info("Перенесён доп. аккаунт: %s", fmt_user(me))
+                elif extra:
+                    await safe_disconnect(extra)
+            if not self.storage.watch_words:
+                words = await self.load_legacy_watch_words(client)
+                if words:
+                    self.storage.set_watch_words(words)
+                    self.watch_words = self.storage.watch_words
+            self.storage.mark_migrated()
+        except Exception:
+            logger.exception("Перенос старых данных не удался")
+
+    async def check_clients(self) -> None:
+        now = time.monotonic()
+        for sender_id, pending in list(self.pending_logins.items()):
+            if now - pending.get("started", now) > LOGIN_TTL:
+                self.pending_logins.pop(sender_id, None)
+                if pending.get("client"):
+                    await safe_disconnect(pending["client"])
+        for account_id, client in list(self.clients.items()):
+            if client.is_connected():
+                continue
+            name = self.names.get(account_id, str(account_id))
+            try:
+                await client.connect()
+                authorized = await client.is_user_authorized()
+            except AUTH_ERRORS:
+                authorized = False
             except Exception as error:
-                logger.error("Ошибка подключения доп. аккаунта: %s", error)
+                logger.warning("Аккаунт %s: переподключение не удалось (%r)", name, error)
+                continue
+            if authorized:
+                logger.info("Аккаунт %s снова на связи", name)
+                continue
+            await self.forget_account(account_id)
+            await self.notify_admin(
+                f"⚠️ Сессия аккаунта <b>{html_escape(name)}</b> завершена в Telegram. "
+                "Подключите его заново.",
+                buttons=[[ADD_BUTTON]],
+            )
+
+    async def forget_account(self, account_id: int, log_out: bool = False) -> None:
+        client = self.clients.pop(account_id, None)
+        self.names.pop(account_id, None)
+        if account_id != ADMIN_ID:
+            self.owner_ids.discard(account_id)
+        self.storage.remove_account(account_id)
+        if client:
+            if log_out:
+                try:
+                    await client.log_out()
+                    return
+                except Exception:
+                    pass
+            await safe_disconnect(client)
+
+    async def watchdog(self) -> None:
+        while True:
+            await asyncio.sleep(WATCHDOG_SECONDS)
+            try:
+                await self.check_clients()
+            except Exception:
+                logger.exception("Ошибка проверки аккаунтов")
+
+    async def notify_admin(self, text: str, buttons=None) -> None:
+        try:
+            await self.bot.send_message(ADMIN_ID, text, parse_mode="html", buttons=buttons)
+        except Exception as error:
+            logger.warning("Не удалось написать админу: %r", error)
 
     # ---------------------------------------------------------------- запуск
     async def start(self) -> None:
-        await self.user.connect()
-        if not await self.user.is_user_authorized():
-            raise RuntimeError(
-                "Сессия аккаунта-сканера не авторизована. "
-                "Обновите USER_SESSION_STRING в закрытых переменных Railway."
+        if not self.storage.persistent:
+            logger.warning(
+                "Том не подключён: аккаунты сохраняются в %s и пропадут после перезапуска.",
+                self.storage.directory,
             )
-
-        me = await self.user.get_me()
-        self.scanner_id = me.id
-        self.owner_ids.add(me.id)
-        logger.info("Сканер: %s (ID: %s)", fmt_user(me), me.id)
-        logger.info("Владельцы бота: %s", sorted(self.owner_ids))
-
-        self.watch_words = await self.load_watch_words()
-        logger.info("Слов для мониторинга: %s", len(self.watch_words))
-
         await self.bot.start(bot_token=BOT_TOKEN)
         bot_me = await self.bot.get_me()
         logger.info("Бот: @%s (ID: %s)", bot_me.username, bot_me.id)
 
-        self.user.add_event_handler(self.on_group_message, events.NewMessage(incoming=True))
-        await self.start_extra_accounts()
+        revoked = await self.connect_accounts()
+        logger.info("Аккаунтов на связи: %s из %s", len(self.all_user_clients), len(self.clients))
+        logger.info("Слов для мониторинга: %s", len(self.watch_words))
 
         self.bot.add_event_handler(self.cmd_start, events.NewMessage(pattern=r"^/start"))
         self.bot.add_event_handler(self.cmd_help, events.NewMessage(pattern=r"^/help"))
+        self.bot.add_event_handler(self.cmd_cancel, events.NewMessage(pattern=r"^/cancel$"))
         self.bot.add_event_handler(
             self.cmd_search, events.NewMessage(pattern=r"^/(?:search|find)(?:\s|$)")
         )
@@ -146,40 +326,61 @@ class DeepSearchBot:
         self.bot.add_event_handler(self.cmd_accounts, events.NewMessage(pattern=r"^/accounts$"))
         self.bot.add_event_handler(self.cmd_delaccount, events.NewMessage(pattern=r"^/delaccount(?:\s|$)"))
         self.bot.add_event_handler(self.cmd_any, events.NewMessage(incoming=True))
+        self.bot.add_event_handler(self.on_callback, events.CallbackQuery())
 
+        for name in revoked:
+            await self.notify_admin(
+                f"⚠️ Сессия аккаунта <b>{html_escape(name)}</b> завершена в Telegram. "
+                "Подключите его заново.",
+                buttons=[[ADD_BUTTON]],
+            )
+        if not self.clients:
+            await self.notify_admin(
+                "Бот запущен, но Telegram-аккаунт для поиска не подключён.\n"
+                "Нажмите кнопку — это займёт минуту.",
+                buttons=[[ADD_BUTTON]],
+            )
+
+        self.watchdog_task = asyncio.create_task(self.watchdog())
         logger.info("Готов к поиску")
         await self.bot.run_until_disconnected()
+        raise RuntimeError("Соединение бота с Telegram потеряно")
 
     # ------------------------------------------------------------ обработчики
+    def start_text(self) -> str:
+        if not self.clients:
+            return (
+                "Чтобы искать сообщения, подключите свой Telegram-аккаунт: "
+                "бот ищет по группам, где этот аккаунт состоит.\n\n"
+                "Нажмите «Подключить аккаунт» — это займёт минуту."
+            )
+        online = len(self.all_user_clients)
+        return (
+            "Пришлите <code>@ник</code>, ID или телефон — найду сообщения этого человека в группах.\n"
+            "Поиск по фразе: <code>/web фраза</code>\n\n"
+            f"Подключено аккаунтов: <b>{len(self.clients)}</b>, на связи: <b>{online}</b>."
+        )
+
+    async def deny(self, event) -> None:
+        await event.respond(NO_ACCESS.format(event.sender_id), parse_mode="html")
+
     async def cmd_start(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /start от ID %s", event.sender_id)
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
-        await event.respond(HELP_TEXT, parse_mode="html")
+        await event.respond(self.start_text(), parse_mode="html", buttons=MENU_BUTTONS)
 
     async def cmd_help(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         await event.respond(HELP_TEXT, parse_mode="html")
 
     async def cmd_search(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /search от ID %s", event.sender_id)
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
@@ -192,46 +393,94 @@ class DeepSearchBot:
     async def cmd_any(self, event: events.NewMessage.Event) -> None:
         text = (event.message.text or "").strip()
         logger.info("Входящее от ID %s", event.sender_id)
-        if not text or text.startswith("/"):
+        if text.startswith("/"):
+            return
+        media = getattr(event.message, "media", None)
+        is_contact = isinstance(media, MessageMediaContact)
+        if not text and not is_contact:
             return
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
+            return
+        if text.lower() in {"отмена", "отменить", "cancel"}:
+            await self.cancel_login(event)
             return
         pending = self.pending_logins.get(event.sender_id)
         if pending:
             step = pending.get("step")
             if step == "phone":
-                await self._handle_login_phone(event, text)
+                phone = "+" + re.sub(r"\D", "", media.phone_number) if is_contact else text
+                await self._handle_login_phone(event, phone)
             elif step == "code":
-                await self._handle_login_code(event, text)
+                await event.respond(
+                    "Наберите код кнопками под сообщением с кодом — "
+                    "если прислать его текстом, Telegram его отменит."
+                )
             elif step == "password":
                 await self._handle_login_password(event, text)
             return
+        if not text:
+            return
         await self.run_search(event, text)
 
-    def is_admin(self, event: events.NewMessage.Event) -> bool:
-        return event.is_private and event.sender_id in self.owner_ids
+    def is_admin(self, event) -> bool:
+        return bool(event.is_private) and event.sender_id in self.owner_ids
+
+    async def reply_no_accounts(self, event) -> bool:
+        """Сообщает, если искать нечем. Возвращает True, когда поиск невозможен."""
+        if self.all_user_clients:
+            return False
+        if self.clients:
+            asyncio.create_task(self.check_clients())
+            await event.respond(
+                "Аккаунты сейчас не на связи с Telegram — переподключаю. Повторите через минуту."
+            )
+        else:
+            await event.respond(
+                "Сначала подключите Telegram-аккаунт — бот ищет по его группам.",
+                buttons=[[ADD_BUTTON]],
+            )
+        return True
 
     # --------------------------------------------------------------- сервис
     async def resolve_user(self, query: str) -> Optional[User]:
+        client = self.all_user_clients[0]
         try:
             if query.startswith("+"):
                 digits = "".join(ch for ch in query if ch.isdigit())
-                contacts = await self.user(functions.contacts.GetContactsRequest(hash=0))
+                contacts = await client(functions.contacts.GetContactsRequest(hash=0))
                 for candidate in contacts.users:
                     if candidate.phone and candidate.phone == digits:
                         return candidate
                 return None
-            entity = await self.user.get_entity(int(query) if query.isdigit() else query)
+            entity = await client.get_entity(int(query) if query.isdigit() else query)
             return entity if isinstance(entity, User) else None
         except FloodWaitError:
             raise
         except ValueError:
             return None
+
+    async def run_on_clients(self, make_runner, progress) -> list[dict]:
+        """Запускает поиск на каждом аккаунте; недоступный аккаунт пропускается."""
+        clients = self.all_user_clients
+        results = []
+        failed = 0
+        for index, client in enumerate(clients, 1):
+            await progress(f"Сканирую аккаунт {index}/{len(clients)}…")
+            try:
+                results.append(await make_runner(client).run())
+            except (ConnectionError, *AUTH_ERRORS) as error:
+                failed += 1
+                logger.warning("Аккаунт пропущен в поиске: %r", error)
+        if failed:
+            asyncio.create_task(self.check_clients())
+        if not results:
+            raise ConnectionError("Ни один аккаунт не на связи с Telegram")
+        if failed:
+            results[0].setdefault("notes", []).append(
+                f"Аккаунтов не на связи: {failed} — их группы не проверены."
+            )
+        return results
 
     async def deep_search(self, user: User, status=None) -> dict:
         async def progress(text):
@@ -241,15 +490,13 @@ class DeepSearchBot:
                 except RPCError:
                     pass
 
-        results = []
-        clients = self.all_user_clients
-        for index, client in enumerate(clients, 1):
-            await progress(f"Сканирую аккаунт {index}/{len(clients)}…")
-            runner = SearchRunner(
+        results = await self.run_on_clients(
+            lambda client: SearchRunner(
                 client, user, max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
                 progress=progress,
-            )
-            results.append(await runner.run())
+            ),
+            progress,
+        )
         merged = self.merge_user_results(results)
         self.next_search_at = time.monotonic() + merged.get("retry_after", 0)
         return merged
@@ -340,11 +587,7 @@ class DeepSearchBot:
     async def cmd_web(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /web от ID %s", event.sender_id)
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
@@ -376,36 +619,25 @@ class DeepSearchBot:
                 return word
         return None
 
-    async def load_watch_words(self) -> list[str]:
+    async def load_legacy_watch_words(self, client) -> list[str]:
+        """Старый формат: список слов в «Избранном» аккаунта-сканера."""
         try:
-            async for message in self.user.iter_messages("me", search="#watchwords", limit=1):
+            async for message in client.iter_messages("me", search="#watchwords", limit=1):
                 if message.message and message.message.startswith("#watchwords"):
                     return self.parse_words(message.message[len("#watchwords"):].strip())
         except Exception as error:
-            logger.error("Ошибка загрузки списка слов: %s", error)
+            logger.error("Ошибка загрузки списка слов: %r", error)
         return []
 
     async def save_watch_words(self) -> None:
-        text = "#watchwords\n" + "\n".join(sorted(self.watch_words))
         try:
-            async for message in self.user.iter_messages("me", search="#watchwords", limit=1):
-                if message.message and message.message.startswith("#watchwords"):
-                    await self.user.edit_message("me", message.id, text)
-                    return
-        except Exception as error:
-            logger.error("Ошибка обновления списка слов: %s", error)
-        try:
-            await self.user.send_message("me", text)
-        except Exception as error:
-            logger.error("Ошибка сохранения списка слов: %s", error)
+            self.storage.set_watch_words(self.watch_words)
+        except OSError:
+            logger.exception("Ошибка сохранения списка слов")
 
     async def cmd_addwords(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         words = []
         parts = (event.message.text or "").split(maxsplit=1)
@@ -448,27 +680,19 @@ class DeepSearchBot:
 
     async def cmd_words(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         if not self.watch_words:
             await event.respond("Список слов пуст.")
             return
-        text = "📋 <b>Слова для мониторинга:</b>\n" + "\n".join(
-            f"• <code>{html_escape(word)}</code>" for word in self.watch_words
-        )
-        await event.respond(text, parse_mode="html")
+        header = f"📋 <b>Слова для мониторинга ({len(self.watch_words)}):</b>\n"
+        blocks = [f"• <code>{html_escape(word)}</code>\n" for word in self.watch_words]
+        for part in self.split(header, blocks):
+            await event.respond(part, parse_mode="html")
 
     async def cmd_delword(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
         if len(parts) < 2:
@@ -484,11 +708,7 @@ class DeepSearchBot:
 
     async def cmd_clearwords(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         self.watch_words = []
         await self.save_watch_words()
@@ -496,11 +716,7 @@ class DeepSearchBot:
 
     async def cmd_bulk(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         document = getattr(event.message, "document", None)
         if not document:
@@ -570,15 +786,13 @@ class DeepSearchBot:
                 except RPCError:
                     pass
 
-        results = []
-        clients = self.all_user_clients
-        for index, client in enumerate(clients, 1):
-            await progress(f"Сканирую аккаунт {index}/{len(clients)}…")
-            runner = BulkSearchRunner(
+        results = await self.run_on_clients(
+            lambda client: BulkSearchRunner(
                 client, users, max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
                 scan_limit=BULK_SCAN_LIMIT, progress=progress,
-            )
-            results.append(await runner.run())
+            ),
+            progress,
+        )
         merged = self.merge_chat_results(results)
         merged["users"] = users
         merged["resolved"] = len(users)
@@ -592,6 +806,8 @@ class DeepSearchBot:
         return merged
 
     async def run_bulk_search(self, event: events.NewMessage.Event, queries: list[str]) -> None:
+        if await self.reply_no_accounts(event):
+            return
         if self.busy:
             await event.respond("⏳ Уже ищу, подождите.")
             return
@@ -683,8 +899,8 @@ class DeepSearchBot:
             self.next_search_at = time.monotonic() + error.seconds
             await event.respond(f"Telegram временно ограничил запросы. Повторите через {error.seconds} с.")
         except Exception as error:
-            logger.error("Ошибка массового поиска: %s", type(error).__name__)
-            text = "Не удалось завершить поиск. Попробуйте позже."
+            logger.exception("Ошибка массового поиска")
+            text = self.failure_text(error)
             try:
                 if status:
                     await status.edit(text, parse_mode="html")
@@ -695,182 +911,374 @@ class DeepSearchBot:
         finally:
             self.busy = False
 
+    # ------------------------------------------------- подключение аккаунта
     async def cmd_addaccount(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
-        self.pending_logins[event.sender_id] = {"step": "phone"}
+        await self.begin_login(event)
+
+    async def cmd_cancel(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        await self.cancel_login(event)
+
+    async def begin_login(self, event) -> None:
+        await self.drop_login(event.sender_id)
+        self.pending_logins[event.sender_id] = {"step": "phone", "started": time.monotonic()}
         await event.respond(
-            "Введите номер телефона добавляемого аккаунта в формате <code>+79991234567</code>.\n\n"
-            "Бот пришлёт код в Telegram этого аккаунта.",
+            "Нажмите кнопку <b>«📱 Отправить мой номер»</b> внизу — подключу этот аккаунт.\n\n"
+            "Чтобы подключить другой аккаунт, пришлите его номер: <code>+79991234567</code>.",
             parse_mode="html",
+            buttons=[
+                [Button.request_phone("📱 Отправить мой номер", resize=True, single_use=True)],
+                [Button.text("Отмена", resize=True, single_use=True)],
+            ],
         )
 
-    async def _handle_login_phone(self, event: events.NewMessage.Event, text: str) -> None:
-        phone = text.strip()
-        if not phone.startswith("+"):
-            await event.respond("Номер должен начинаться с <code>+</code>. Попробуйте снова <code>/addaccount</code>.", parse_mode="html")
-            self.pending_logins.pop(event.sender_id, None)
-            return
-        client = create_client("", API_ID, API_HASH)
-        try:
-            await client.connect()
-            sent = await client.send_code_request(phone)
-            self.pending_logins[event.sender_id] = {
-                "step": "code", "client": client, "phone": phone,
-                "phone_code_hash": sent.phone_code_hash,
-            }
-            await event.respond("Код отправлен. Введите его (только цифры).", parse_mode="html")
-        except FloodWaitError as error:
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond(f"Слишком много попыток. Повторите через {error.seconds} с.")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-        except Exception as error:
-            logger.error("Ошибка отправки кода: %s", error)
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond("Не удалось отправить код. Проверьте номер и попробуйте снова <code>/addaccount</code>.", parse_mode="html")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+    async def drop_login(self, sender_id: int) -> bool:
+        pending = self.pending_logins.pop(sender_id, None)
+        if pending and pending.get("client"):
+            await safe_disconnect(pending["client"])
+        return pending is not None
 
-    async def _handle_login_code(self, event: events.NewMessage.Event, text: str) -> None:
-        pending = self.pending_logins.get(event.sender_id)
-        if not pending:
-            return
-        code = text.strip()
-        try:
-            await pending["client"].sign_in(
-                pending["phone"], code,
-                phone_code_hash=pending["phone_code_hash"],
-            )
-            await self._finish_add_account(event, pending["client"])
-        except SessionPasswordNeededError:
-            pending["step"] = "password"
-            await event.respond("У аккаунта включена двухэтапная авторизация. Введите пароль.", parse_mode="html")
-        except FloodWaitError as error:
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond(f"Слишком много попыток. Повторите через {error.seconds} с.")
-            try:
-                await pending["client"].disconnect()
-            except Exception:
-                pass
-        except Exception as error:
-            logger.error("Ошибка ввода кода: %s", error)
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond("Код не подошёл. Попробуйте снова <code>/addaccount</code>.", parse_mode="html")
-            try:
-                await pending["client"].disconnect()
-            except Exception:
-                pass
+    async def cancel_login(self, event) -> None:
+        had = await self.drop_login(event.sender_id)
+        await event.respond(
+            "Подключение отменено." if had else "Нечего отменять.",
+            buttons=Button.clear(),
+        )
 
-    async def _handle_login_password(self, event: events.NewMessage.Event, text: str) -> None:
-        pending = self.pending_logins.get(event.sender_id)
-        if not pending:
-            return
-        try:
-            await pending["client"].sign_in(password=text.strip())
-            await self._finish_add_account(event, pending["client"])
-        except FloodWaitError as error:
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond(f"Слишком много попыток. Повторите через {error.seconds} с.")
-            try:
-                await pending["client"].disconnect()
-            except Exception:
-                pass
-        except Exception as error:
-            logger.error("Ошибка ввода пароля: %s", error)
-            self.pending_logins.pop(event.sender_id, None)
-            await event.respond("Пароль не подошёл. Попробуйте снова <code>/addaccount</code>.", parse_mode="html")
-            try:
-                await pending["client"].disconnect()
-            except Exception:
-                pass
+    @staticmethod
+    def keypad_text(pending: dict, note: str = "") -> str:
+        length = pending.get("length") or 0
+        digits = pending.get("digits", "")
+        shown = " ".join("●" for _ in digits)
+        if length > len(digits):
+            shown = (shown + " " + " ".join("_" for _ in range(length - len(digits)))).strip()
+        text = (
+            f"🔐 Код входа отправлен {pending.get('where', 'в Telegram')}.\n"
+            "Наберите его <b>кнопками ниже</b>. Не пишите код сообщением — "
+            "Telegram сразу его отменит.\n\n"
+            f"Код: <code>{shown or '…'}</code>"
+        )
+        return f"{note}\n\n{text}" if note else text
 
-    async def _finish_add_account(self, event: events.NewMessage.Event, client: TelegramClient) -> None:
-        try:
-            me = await client.get_me()
-            session = client.session.save()
-            data = {"id": me.id, "username": me.username or "", "session": session}
-            await save_account(self.user, data)
-            self.extra_clients[me.id] = client
-            client.add_event_handler(self.on_group_message, events.NewMessage(incoming=True))
+    @staticmethod
+    def keypad_buttons():
+        def key(label, data):
+            return Button.inline(label, data.encode())
+        return [
+            [key("1", "kp:1"), key("2", "kp:2"), key("3", "kp:3")],
+            [key("4", "kp:4"), key("5", "kp:5"), key("6", "kp:6")],
+            [key("7", "kp:7"), key("8", "kp:8"), key("9", "kp:9")],
+            [key("⌫", "kp:del"), key("0", "kp:0"), key("✅ Готово", "kp:ok")],
+            [key("🔁 Новый код", "login:resend"), key("✖ Отмена", "login:cancel")],
+        ]
+
+    async def _handle_login_phone(self, event, text: str) -> None:
+        phone = normalize_phone(text)
+        if not phone:
             await event.respond(
-                f"✅ Аккаунт <b>{html_escape(fmt_user(me))}</b> добавлен.\n"
-                f"Его группы теперь участвуют в поиске и мониторинге.",
+                "Не похоже на номер. Нажмите кнопку «📱 Отправить мой номер» "
+                "или пришлите номер в формате <code>+79991234567</code>.",
                 parse_mode="html",
             )
+            return
+        pending = self.pending_logins[event.sender_id]
+        status = await event.respond("Запрашиваю код входа…", buttons=Button.clear())
+        client = pending.get("client") or create_client(
+            "", API_ID, API_HASH, device_model="Поиск-бот (Railway)",
+        )
+        pending["client"] = client
+        error_text = None
+        sent = None
+        try:
+            if not client.is_connected():
+                await client.connect()
+            sent = await client.send_code_request(phone)
+        except FloodWaitError as error:
+            error_text = f"Telegram просит подождать {error.seconds} с перед новой попыткой."
+        except (PhoneNumberInvalidError, PhoneNumberBannedError):
+            error_text = "Telegram не принял этот номер. Проверьте его и нажмите «Подключить аккаунт» ещё раз."
         except Exception as error:
-            logger.error("Ошибка сохранения аккаунта: %s", error)
-            await event.respond("Не удалось сохранить аккаунт. Попробуйте снова <code>/addaccount</code>.", parse_mode="html")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-        finally:
-            self.pending_logins.pop(event.sender_id, None)
+            logger.exception("Ошибка отправки кода")
+            error_text = f"Не удалось запросить код ({type(error).__name__}). Попробуйте ещё раз."
+        if sent is not None and isinstance(sent.type, SentCodeTypeSetUpEmailRequired):
+            error_text = (
+                "Telegram требует сначала привязать почту для входа: "
+                "Настройки → Конфиденциальность → Почта для входа. Потом попробуйте снова."
+            )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        if error_text:
+            await self.drop_login(event.sender_id)
+            await event.respond(error_text, buttons=[[ADD_BUTTON]])
+            return
+        pending.update({
+            "step": "code", "phone": phone, "phone_code_hash": sent.phone_code_hash,
+            "digits": "", "length": getattr(sent.type, "length", 0) or 0,
+            "where": code_destination(sent.type), "started": time.monotonic(),
+        })
+        await event.respond(
+            self.keypad_text(pending), parse_mode="html", buttons=self.keypad_buttons(),
+        )
+
+    async def on_callback(self, event: events.CallbackQuery.Event) -> None:
+        if not self.is_admin(event):
+            await event.answer("Доступ не выдан.", alert=True)
+            return
+        data = event.data.decode(errors="ignore")
+        if data == "login:start":
+            await event.answer()
+            await self.begin_login(event)
+        elif data == "acc:list":
+            await event.answer()
+            await self.show_accounts(event)
+        elif data == "help":
+            await event.answer()
+            await event.respond(HELP_TEXT, parse_mode="html")
+        elif data.startswith("acc:del:"):
+            await self.delete_account_from_button(event, int(data.split(":")[2]))
+        elif data == "login:cancel":
+            await event.answer()
+            await self.drop_login(event.sender_id)
+            await event.edit("Подключение отменено.", buttons=None)
+        elif data == "login:resend":
+            await self.resend_code(event)
+        elif data.startswith("kp:"):
+            await self.on_keypad(event, data[3:])
+        else:
+            await event.answer()
+
+    async def on_keypad(self, event, key: str) -> None:
+        pending = self.pending_logins.get(event.sender_id)
+        if not pending or pending.get("step") != "code":
+            await event.answer("Подключение устарело. Начните заново.", alert=True)
+            return
+        digits = pending.get("digits", "")
+        if key == "del":
+            digits = digits[:-1]
+        elif key.isdigit() and len(digits) < 10:
+            digits += key
+        pending["digits"] = digits
+        length = pending.get("length") or 0
+        if key == "ok" or (length and len(digits) >= length):
+            if not digits:
+                await event.answer("Сначала наберите код.")
+                return
+            await event.answer("Проверяю…")
+            await self.submit_code(event, pending)
+            return
+        await event.answer()
+        try:
+            await event.edit(self.keypad_text(pending), parse_mode="html", buttons=self.keypad_buttons())
+        except RPCError:
+            pass
+
+    async def resend_code(self, event) -> None:
+        pending = self.pending_logins.get(event.sender_id)
+        if not pending or not pending.get("phone"):
+            await event.answer("Подключение устарело. Начните заново.", alert=True)
+            return
+        try:
+            sent = await pending["client"].send_code_request(pending["phone"])
+        except FloodWaitError as error:
+            await event.answer(f"Подождите {error.seconds} с.", alert=True)
+            return
+        except Exception as error:
+            logger.exception("Ошибка повторной отправки кода")
+            await event.answer(f"Не удалось: {type(error).__name__}", alert=True)
+            return
+        pending.update({
+            "step": "code", "phone_code_hash": sent.phone_code_hash, "digits": "",
+            "length": getattr(sent.type, "length", 0) or 0,
+            "where": code_destination(sent.type), "started": time.monotonic(),
+        })
+        await event.answer("Новый код отправлен.")
+        await event.edit(
+            self.keypad_text(pending, "Отправил новый код."),
+            parse_mode="html", buttons=self.keypad_buttons(),
+        )
+
+    async def submit_code(self, event, pending: dict) -> None:
+        client = pending["client"]
+        try:
+            await event.edit("Проверяю код…", buttons=None)
+        except RPCError:
+            pass
+        try:
+            await client.sign_in(
+                pending["phone"], pending["digits"],
+                phone_code_hash=pending["phone_code_hash"],
+            )
+        except SessionPasswordNeededError:
+            pending["step"] = "password"
+            await event.edit(
+                "🔑 У аккаунта включён облачный пароль (двухэтапная защита).\n"
+                "Пришлите его сообщением — я сразу удалю его из чата.",
+                buttons=[[Button.inline("✖ Отмена", b"login:cancel")]],
+            )
+            return
+        except PhoneCodeInvalidError:
+            pending["digits"] = ""
+            await event.edit(
+                self.keypad_text(pending, "❌ Код неверный, наберите ещё раз."),
+                parse_mode="html", buttons=self.keypad_buttons(),
+            )
+            return
+        except PhoneCodeExpiredError:
+            pending["digits"] = ""
+            await event.edit(
+                self.keypad_text(pending, "⌛ Код устарел. Нажмите «Новый код»."),
+                parse_mode="html", buttons=self.keypad_buttons(),
+            )
+            return
+        except FloodWaitError as error:
+            await self.drop_login(event.sender_id)
+            await event.edit(f"Слишком много попыток. Повторите через {error.seconds} с.", buttons=None)
+            return
+        except Exception as error:
+            logger.exception("Ошибка ввода кода")
+            await self.drop_login(event.sender_id)
+            await event.edit(
+                f"Не удалось войти ({type(error).__name__}). Попробуйте снова.",
+                buttons=[[ADD_BUTTON]],
+            )
+            return
+        await self._finish_add_account(event, client)
+
+    async def _handle_login_password(self, event, text: str) -> None:
+        pending = self.pending_logins.get(event.sender_id)
+        if not pending:
+            return
+        try:
+            await event.delete()
+        except Exception:
+            logger.warning("Не удалось удалить сообщение с паролем")
+        try:
+            await pending["client"].sign_in(password=text)
+        except PasswordHashInvalidError:
+            await event.respond(
+                "❌ Пароль неверный. Пришлите ещё раз или нажмите «Отмена».",
+                buttons=[[Button.inline("✖ Отмена", b"login:cancel")]],
+            )
+            return
+        except FloodWaitError as error:
+            await self.drop_login(event.sender_id)
+            await event.respond(f"Слишком много попыток. Повторите через {error.seconds} с.")
+            return
+        except Exception as error:
+            logger.exception("Ошибка ввода пароля")
+            await self.drop_login(event.sender_id)
+            await event.respond(
+                f"Не удалось войти ({type(error).__name__}). Попробуйте снова.",
+                buttons=[[ADD_BUTTON]],
+            )
+            return
+        await self._finish_add_account(event, pending["client"])
+
+    async def _finish_add_account(self, event, client: TelegramClient) -> None:
+        self.pending_logins.pop(event.sender_id, None)
+        try:
+            me = await client.get_me()
+        except Exception as error:
+            logger.exception("Ошибка получения аккаунта")
+            await safe_disconnect(client)
+            await event.respond(f"Не удалось завершить вход ({type(error).__name__}).", buttons=[[ADD_BUTTON]])
+            return
+        old = self.clients.pop(me.id, None)
+        if old is not None and old is not client:
+            await safe_disconnect(old)
+        if self.env_account_id == me.id:
+            self.env_account_id = None
+        saved = True
+        try:
+            self.storage.upsert_account({
+                "id": me.id, "username": me.username or "", "name": fmt_user(me),
+                "session": client.session.save(),
+            })
+        except OSError:
+            logger.exception("Не удалось сохранить аккаунт")
+            saved = False
+        self.attach(client, me)
+        text = (
+            f"✅ Аккаунт <b>{html_escape(fmt_user(me))}</b> подключён.\n\n"
+            "Теперь просто пришлите <code>@ник</code>, ID или телефон — я найду сообщения."
+        )
+        if not saved or not self.storage.persistent:
+            text += "\n\n⚠️ Хранилище не подключено: после перезапуска аккаунт придётся подключить снова."
+        await event.respond(text, parse_mode="html", buttons=Button.clear())
+
+    # ----------------------------------------------------- список аккаунтов
+    def account_rows(self) -> list[tuple[int, str]]:
+        return [(account_id, self.names.get(account_id, str(account_id))) for account_id in self.clients]
+
+    async def show_accounts(self, event) -> None:
+        rows = self.account_rows()
+        if not rows:
+            await event.respond("Аккаунтов пока нет.", buttons=[[ADD_BUTTON]])
+            return
+        lines = []
+        buttons = []
+        for index, (account_id, name) in enumerate(rows, 1):
+            state = "на связи" if self.clients[account_id].is_connected() else "переподключается"
+            line = f"{index}. {html_escape(name)} (ID: <code>{account_id}</code>) — {state}"
+            if account_id == self.env_account_id:
+                line += ", из USER_SESSION_STRING"
+            else:
+                buttons.append([Button.inline(f"🗑 Отключить {name}", f"acc:del:{account_id}".encode())])
+            lines.append(line)
+        buttons.append([ADD_BUTTON])
+        await event.respond(
+            "👥 <b>Подключённые аккаунты:</b>\n" + "\n".join(lines),
+            parse_mode="html", buttons=buttons,
+        )
 
     async def cmd_accounts(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
-        if not self.extra_clients:
-            await event.respond("Дополнительных аккаунтов пока нет.")
-            return
-        lines = []
-        for index, (uid, client) in enumerate(self.extra_clients.items(), 1):
-            try:
-                me = await client.get_me()
-                lines.append(f"{index}. {html_escape(fmt_user(me))} (ID: <code>{me.id}</code>)")
-            except Exception:
-                lines.append(f"{index}. [не удалось получить данные] ID: <code>{uid}</code>")
-        await event.respond(
-            "📋 <b>Подключённые дополнительные аккаунты:</b>\n" + "\n".join(lines),
-            parse_mode="html",
-        )
+        await self.show_accounts(event)
+
+    async def remove_account(self, account_id: int) -> Optional[str]:
+        """Отключает аккаунт и завершает его сессию. Возвращает текст ошибки или None."""
+        if account_id == self.env_account_id:
+            return "Этот аккаунт задан переменной USER_SESSION_STRING в Railway — уберите её там."
+        if account_id not in self.clients:
+            return "Такого аккаунта нет."
+        await self.forget_account(account_id, log_out=True)
+        return None
+
+    async def delete_account_from_button(self, event, account_id: int) -> None:
+        name = self.names.get(account_id, str(account_id))
+        error = await self.remove_account(account_id)
+        await event.answer(error or "Аккаунт отключён.", alert=bool(error))
+        if not error:
+            await event.respond(f"Аккаунт <b>{html_escape(name)}</b> отключён.", parse_mode="html")
 
     async def cmd_delaccount(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
-            await event.respond(
-                f"Ваш ID: <code>{event.sender_id}</code>\n"
-                "Доступ к поиску не выдан.",
-                parse_mode="html",
-            )
+            await self.deny(event)
             return
         parts = (event.message.text or "").split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].strip():
+        rows = self.account_rows()
+        try:
+            index = int(parts[1].strip()) - 1 if len(parts) > 1 else -1
+            if index < 0 or index >= len(rows):
+                raise ValueError
+        except ValueError:
             await event.respond(
                 "Напишите номер аккаунта из списка <code>/accounts</code>: <code>/delaccount 1</code>",
                 parse_mode="html",
             )
             return
-        try:
-            index = int(parts[1].strip()) - 1
-            if index < 0 or index >= len(self.extra_clients):
-                raise ValueError
-        except ValueError:
-            await event.respond("Неверный номер. Посмотрите список через <code>/accounts</code>.", parse_mode="html")
-            return
-        uid = list(self.extra_clients.keys())[index]
-        client = self.extra_clients.pop(uid)
-        try:
-            await delete_account(self.user, uid)
-            await client.disconnect()
-            await event.respond(f"Аккаунт <code>{uid}</code> удалён.", parse_mode="html")
-        except Exception as error:
-            logger.error("Ошибка удаления аккаунта: %s", error)
-            await event.respond("Не удалось удалить аккаунт.", parse_mode="html")
+        account_id, name = rows[index]
+        error = await self.remove_account(account_id)
+        await event.respond(error or f"Аккаунт <b>{html_escape(name)}</b> отключён.", parse_mode="html")
 
     async def on_group_message(self, event: events.NewMessage.Event) -> None:
         if event.out or event.is_private or not self.watch_words:
@@ -910,15 +1318,9 @@ class DeepSearchBot:
             )
             if link:
                 alert += f'\n\n<a href="{html_escape(link, quote=True)}">→ Перейти к сообщению</a>'
-            for admin_id in self.owner_ids:
-                if admin_id == self.scanner_id:
-                    continue
-                try:
-                    await self.bot.send_message(admin_id, alert, parse_mode="html", link_preview=False)
-                except Exception:
-                    pass
-        except Exception as error:
-            logger.error("Ошибка мониторинга сообщения: %s", error)
+            await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)
+        except Exception:
+            logger.exception("Ошибка мониторинга сообщения")
 
     # ------------------------------------------------------------ оформление
     def format_results(self, result: dict, per_chat: int = 100) -> list[str]:
@@ -1108,22 +1510,28 @@ class DeepSearchBot:
                 except RPCError:
                     pass
 
-        results = []
-        clients = self.all_user_clients
-        for index, client in enumerate(clients, 1):
-            await progress(f"Сканирую аккаунт {index}/{len(clients)}…")
-            runner = PhraseSearchRunner(
+        results = await self.run_on_clients(
+            lambda client: PhraseSearchRunner(
                 client, phrase, max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
                 progress=progress,
-            )
-            results.append(await runner.run())
+            ),
+            progress,
+        )
         merged = self.merge_chat_results(results)
         merged["phrase"] = phrase
         self.next_search_at = time.monotonic() + merged.get("retry_after", 0)
         return merged
 
     # -------------------------------------------------------------- сценарий
+    def failure_text(self, error: Exception) -> str:
+        if isinstance(error, (ConnectionError, *AUTH_ERRORS)):
+            asyncio.create_task(self.check_clients())
+            return "Аккаунт потерял связь с Telegram — переподключаю. Повторите через минуту."
+        return "Не удалось завершить поиск. Попробуйте позже."
+
     async def run_search(self, event: events.NewMessage.Event, query: str) -> None:
+        if await self.reply_no_accounts(event):
+            return
         if self.busy:
             await event.respond("⏳ Уже ищу, подождите.")
             return
@@ -1188,8 +1596,8 @@ class DeepSearchBot:
             self.next_search_at = time.monotonic() + error.seconds
             await event.respond(f"Telegram временно ограничил запросы. Повторите через {error.seconds} с.")
         except Exception as error:
-            logger.error("Ошибка поиска: %s", type(error).__name__)
-            text = "Не удалось завершить поиск. Попробуйте позже."
+            logger.exception("Ошибка поиска")
+            text = self.failure_text(error)
             try:
                 if status:
                     await status.edit(text, parse_mode="html")
@@ -1201,6 +1609,8 @@ class DeepSearchBot:
             self.busy = False
 
     async def run_phrase_search(self, event: events.NewMessage.Event, phrase: str) -> None:
+        if await self.reply_no_accounts(event):
+            return
         if self.busy:
             await event.respond("⏳ Уже ищу, подождите.")
             return
@@ -1252,8 +1662,8 @@ class DeepSearchBot:
             self.next_search_at = time.monotonic() + error.seconds
             await event.respond(f"Telegram временно ограничил запросы. Повторите через {error.seconds} с.")
         except Exception as error:
-            logger.error("Ошибка поиска по фразе: %s", type(error).__name__)
-            text = "Не удалось завершить поиск. Попробуйте позже."
+            logger.exception("Ошибка поиска по фразе")
+            text = self.failure_text(error)
             try:
                 if status:
                     await status.edit(text, parse_mode="html")
@@ -1271,8 +1681,8 @@ async def main() -> None:
         await bot.start()
     except KeyboardInterrupt:
         logger.info("Остановлено")
-    except Exception as error:
-        logger.error("Критическая ошибка: %s", error)
+    except Exception:
+        logger.exception("Критическая ошибка — процесс завершается, Railway перезапустит его")
         raise
 
 

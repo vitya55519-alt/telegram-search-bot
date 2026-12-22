@@ -43,3 +43,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local account storage (sessions!)
+data/
