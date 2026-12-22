@@ -763,16 +763,66 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["total_messages"], 1)
         self.sleep.assert_any_await(26)
 
-    async def test_repeated_short_floodwaits_stop_after_total_budget(self):
+    def fake_clock(self, start=1000.0, advance=True):
+        """Часы модуля поиска; замоканный sleep двигает их вперёд."""
+        now = {"t": start}
+        self._patch("search_service.clock", side_effect=lambda: now["t"])
+        if advance:
+            async def sleep(seconds):
+                now["t"] += max(seconds, 0)
+            self.sleep.side_effect = sleep
+        return now
+
+    async def test_repeated_floodwaits_stop_without_running_past_deadline(self):
+        now = self.fake_clock()
         groups = [group(ident) for ident in range(320, 330)]
         self.client.dialogs = groups
         for entity in groups:
             self.history(entity, FloodWaitError(request=None, capture=50))
         result = await self.runner.run()
-        waited = sum(call.args[0] for call in self.sleep.await_args_list if call.args[0] > 1)
-        self.assertLessEqual(waited, search_service.FLOOD_PAUSE_TOTAL)
+        self.assertLessEqual(now["t"] - 1000.0, search_service.SEARCH_SECONDS)
         self.assertEqual(result["retry_after"], 50)
         self.assertEqual(result["checked"], 0)
+        self.assertTrue(any("ограничива" in note or "не помещается" in note for note in result["notes"]))
+
+    async def test_parallel_floodwaits_count_once_and_share_one_pause(self):
+        self.fake_clock(advance=False)
+        self.runner.deadline = 1000.0 + 600
+        for _ in range(4):  # четыре потока получили лимит в один момент
+            self.assertTrue(await self.runner.pause(FloodWaitError(request=None, capture=50)))
+        self.assertEqual(self.runner.paused, 51)
+        self.assertEqual(self.runner.pause_until, 1051.0)
+        self.assertEqual([c.args[0] for c in self.sleep.await_args_list], [51.0] * 4)
+
+    async def test_old_budget_no_longer_stops_a_search_with_time_left(self):
+        # Раньше 4 потока «съедали» 240 с суммой ожиданий примерно за минуту.
+        now = self.fake_clock(advance=False)
+        self.runner.deadline = 1000.0 + 600
+        for step in range(8):
+            now["t"] = 1000.0 + step * 35
+            self.assertTrue(await self.runner.pause(FloodWaitError(request=None, capture=30)))
+        self.assertGreater(sum(c.args[0] for c in self.sleep.await_args_list), search_service.FLOOD_PAUSE_TOTAL)
+        self.assertEqual(self.runner.notes, [])
+
+    async def test_floodwait_that_does_not_fit_before_deadline_stops_search(self):
+        self.fake_clock(advance=False)
+        self.runner.deadline = 1000.0 + 30
+        self.assertFalse(await self.runner.pause(FloodWaitError(request=None, capture=50)))
+        self.assertEqual(self.runner.retry_after, 50)
+        self.assertTrue(any("не помещается" in note for note in self.runner.notes))
+        self.sleep.assert_not_awaited()
+
+    async def test_other_requests_wait_for_the_shared_pause(self):
+        self.fake_clock(advance=False)
+        self.runner.pause_until = 1020.0
+        await self.runner.call(AsyncMock(return_value="ok"), 5)
+        self.sleep.assert_awaited_once_with(20.0)
+
+    async def test_long_floodwait_over_limit_stops_at_once(self):
+        self.fake_clock(advance=False)
+        seconds = search_service.FLOOD_PAUSE_MAX + 1
+        self.assertFalse(await self.runner.pause(FloodWaitError(request=None, capture=seconds)))
+        self.assertTrue(any(f"остановил запросы на {seconds} с" in note for note in self.runner.notes))
 
     async def test_floodwait_during_public_discovery_still_scans_found_sources(self):
         public = channel()
@@ -820,7 +870,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(search_service, "SEARCH_SECONDS", -1):
             result = await self.runner.run()
         self.assertEqual(self.client.scan_calls, [])
-        self.assertTrue(any("предел 10 минут" in note for note in result["notes"]))
+        self.assertTrue(any("Достигнут предел" in note for note in result["notes"]))
         self.assertGreaterEqual(result.get("elapsed", self.runner.elapsed), 0)
 
     async def test_broadcast_without_author_profiles_is_skipped_but_profile_channel_is_not(self):
@@ -842,9 +892,9 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_floodwait_resolving_web_source_is_not_retried(self):
         self.indexed.return_value = [("public_news", 1), ("other_news", 1)]
-        self.client.entities["@public_news"] = FloodWaitError(request=None, capture=119)
+        self.client.entities["@public_news"] = FloodWaitError(request=None, capture=150)
         result = await self.runner.run()
-        self.assertEqual(result["retry_after"], 119)
+        self.assertEqual(result["retry_after"], 150)
         self.assertEqual(self.client.entity_calls, ["@public_news"])
         self.assertEqual(self.client.message_calls, [])
         self.sleep.assert_not_awaited()

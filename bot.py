@@ -49,7 +49,7 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "")
-MAX_PER_CHAT = int(os.getenv("MAX_PER_CHAT", "1000"))
+MAX_PER_CHAT = int(os.getenv("MAX_PER_CHAT", "3000"))
 # Сколько сообщений на чат показываем в чате; полный список уходит файлом.
 SHOWN_PER_CHAT = 100
 MAX_CHATS = int(os.getenv("MAX_CHATS", "300"))
