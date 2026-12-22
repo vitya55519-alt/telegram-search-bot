@@ -30,7 +30,7 @@ from telethon.tl.types.auth import (
 )
 
 from accounts import create_client, load_accounts
-from monitor import ChatMonitor, parse_chat_refs
+from monitor import MONITOR_POSTS, ChatMonitor, parse_chat_refs
 from search_service import SearchRunner, PhraseSearchRunner, BulkSearchRunner, message_link
 from sense_filter import SenseFilter
 from storage import Storage
@@ -897,6 +897,8 @@ class DeepSearchBot:
             "в течение минуты, без вступления.",
             f"\n💬 Комментарии каналов, на которые подписан аккаунт: обсуждений без вступления "
             f"<b>{len(self.monitor.discussions)}</b>, проверяются каждые 2–10 минут.",
+            "\nПосты каналов не присылаются — только сообщения людей в группах и комментарии."
+            if not MONITOR_POSTS else "\nПосты каналов тоже присылаются (MONITOR_POSTS=1).",
             f"\n🤖 {self.sense_status()}.",
         ]
         if not words:
@@ -1547,6 +1549,7 @@ class DeepSearchBot:
             logger.exception("Не удалось сохранить аккаунт")
             saved = False
         self.attach(client, me)
+        self.monitor.rediscover()
         logger.info("Аккаунт подключён через бота: %s (сохранён: %s)", fmt_user(me), saved)
         text = (
             f"✅ Аккаунт <b>{html_escape(fmt_user(me))}</b> подключён.\n\n"
@@ -1594,6 +1597,7 @@ class DeepSearchBot:
         if account_id not in self.clients:
             return "Такого аккаунта нет."
         await self.forget_account(account_id, log_out=True)
+        self.monitor.rediscover()
         return None
 
     async def delete_account_from_button(self, event, account_id: int) -> None:
@@ -1627,6 +1631,8 @@ class DeepSearchBot:
         """Мгновенные сообщения из чатов, где состоит подключённый аккаунт."""
         if event.out or event.is_private or not self.watch_words:
             return
+        if not MONITOR_POSTS and getattr(event, "is_channel", False) and not getattr(event, "is_group", False):
+            return  # пост канала, а не комментарий
         chat_id = getattr(event, "chat_id", None)
         if chat_id is None:
             return
@@ -1642,6 +1648,12 @@ class DeepSearchBot:
             logger.exception("Ошибка мониторинга сообщения")
 
     @staticmethod
+    def is_post(chat, message) -> bool:
+        """Пост канала или его автоматическая копия в группе обсуждения."""
+        broadcast = isinstance(chat, Channel) and bool(getattr(chat, "broadcast", False))
+        return broadcast or ChatMonitor.is_channel_copy(message)
+
+    @staticmethod
     def highlight(text: str, term: str) -> str:
         """Экранирует текст и выделяет жирным найденное слово правила."""
         regex = DeepSearchBot.term_regex(html_escape(term))
@@ -1654,6 +1666,8 @@ class DeepSearchBot:
         """Присылает админу сообщение со словом из списка. True — уведомление отправлено."""
         text = (getattr(message, "message", None) or "").strip()
         if not text or not self.watch_words:
+            return False
+        if not MONITOR_POSTS and self.is_post(chat, message):
             return False
         entries = list(self.matching_entries(text))
         if not entries:
