@@ -22,6 +22,7 @@ from telethon.errors import (
     UserDeactivatedBanError, UserDeactivatedError,
 )
 from telethon.sessions import StringSession
+from telethon.tl import types as tl_types
 from telethon.tl.types import Channel, MessageMediaContact, User
 from telethon.tl.types.auth import (
     SentCodeTypeApp, SentCodeTypeCall, SentCodeTypeEmailCode,
@@ -141,6 +142,35 @@ def fmt_user(user: User) -> str:
         part for part in (user.first_name, user.last_name) if part
     ).strip()
     return name or str(user.id)
+
+
+MESSAGE_LINK = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:c/(?P<internal>\d+)|(?P<username>[A-Za-z][A-Za-z0-9_]{3,31}))"
+    r"/(?:\d+/)?(?P<msg>\d+)/?(?:\?(?P<query>\S*))?$"
+)
+
+
+def parse_message_link(text: str) -> Optional[dict]:
+    """Ссылка на сообщение или комментарий: t.me/chat/123, t.me/chat/123?comment=456, t.me/c/1/2."""
+    match = MESSAGE_LINK.match((text or "").strip())
+    if not match:
+        return None
+    comment = re.search(r"(?:^|&)comment=(\d+)", match.group("query") or "")
+    chat = match.group("username") or int(match.group("internal"))
+    return {"chat": chat, "msg": int(match.group("msg")), "comment": int(comment.group(1)) if comment else None}
+
+
+def forward_author(message) -> Optional[tuple[str, object]]:
+    """Автор пересланного сообщения: ("user", id), ("channel", None) или ("hidden", имя)."""
+    forward = getattr(message, "fwd_from", None)
+    if forward is None:
+        return None
+    peer = getattr(forward, "from_id", None)
+    if isinstance(peer, tl_types.PeerUser):
+        return "user", peer.user_id
+    if isinstance(peer, (tl_types.PeerChannel, tl_types.PeerChat)):
+        return "channel", None
+    return "hidden", getattr(forward, "from_name", None)
 
 
 class DeepSearchBot:
@@ -453,12 +483,15 @@ class DeepSearchBot:
         is_contact = isinstance(media, MessageMediaContact)
         waiting = self.pending_input.get(event.sender_id)
         has_file = bool(getattr(event.message, "document", None))
-        if not text and not is_contact and not (waiting and has_file):
+        forwarded = forward_author(event.message)
+        if not text and not is_contact and not (waiting and has_file) and not forwarded:
             return
         if not self.is_admin(event):
             if not event.is_private:
                 return
-            if text and self.can_search(event):
+            if forwarded and self.can_search(event):
+                await self.search_forward(event, forwarded)
+            elif text and self.can_search(event):
                 await self.run_search(event, text)
             else:
                 await self.deny(event)
@@ -490,9 +523,31 @@ class DeepSearchBot:
             elif step == "password":
                 await self._handle_login_password(event, text)
             return
+        if forwarded:
+            await self.search_forward(event, forwarded)
+            return
         if not text:
             return
         await self.run_search(event, text)
+
+    async def search_forward(self, event, forwarded) -> None:
+        """Пересланное сообщение: показывает ID автора и ищет его сообщения."""
+        kind, value = forwarded
+        if kind == "channel":
+            await event.respond(
+                "Это пост канала, а не сообщение человека. Перешлите комментарий или пришлите ссылку на него."
+            )
+            return
+        if kind == "hidden":
+            name = f" ({html_escape(value)})" if value else ""
+            await event.respond(
+                f"Автор{name} скрыл свой аккаунт в пересылке — Telegram не показывает его ID.\n\n"
+                "Пришлите ссылку на это сообщение: зажмите его → «Копировать ссылку».",
+                parse_mode="html",
+            )
+            return
+        await event.respond(f"👤 Автор пересланного сообщения: ID <code>{value}</code>", parse_mode="html")
+        await self.run_search(event, str(value))
 
     def is_admin(self, event) -> bool:
         return bool(event.is_private) and event.sender_id in self.owner_ids
@@ -566,8 +621,75 @@ class DeepSearchBot:
                 return entity
         return None
 
+    async def fetch_linked(self, client, link: dict):
+        """Открывает сообщение по ссылке глазами этого аккаунта."""
+        chat = link["chat"]
+        entity = await client.get_entity(chat if isinstance(chat, str) else tl_types.PeerChannel(chat))
+        if not link.get("comment"):
+            return await client.get_messages(entity, ids=link["msg"])
+        found = await client(functions.messages.GetDiscussionMessageRequest(peer=entity, msg_id=link["msg"]))
+        if not found.messages:
+            return None
+        group_id = utils.get_peer_id(found.messages[0].peer_id)
+        group = next((c for c in found.chats if utils.get_peer_id(c) == group_id), None)
+        if group is None:
+            return None
+        return await client.get_messages(group, ids=link["comment"])
+
+    async def author_on(self, client, link: dict, user_id: Optional[int] = None) -> Optional[User]:
+        """Автор сообщения по ссылке — со своим для этого аккаунта ключом доступа."""
+        try:
+            message = await self.fetch_linked(client, link)
+            if message is None:
+                return None
+            sender = getattr(message, "sender", None) or await message.get_sender()
+        except FloodWaitError:
+            raise
+        except (ValueError, TypeError, RPCError):
+            return None
+        if not isinstance(sender, User) or getattr(sender, "min", False) or sender.bot:
+            return None
+        if user_id is not None and sender.id != user_id:
+            return None
+        return sender
+
+    async def user_from_link(self, link: dict) -> Optional[User]:
+        for client in self.all_user_clients:
+            user = await self.author_on(client, link)
+            if user is not None:
+                return user
+        return None
+
+    async def learn_user(self, client, user_id: int, links: list[dict]) -> Optional[User]:
+        """Аккаунт, не знакомый с человеком, узнаёт его по сообщению, которое нашёл другой аккаунт."""
+        for link in links[:5]:
+            try:
+                user = await self.author_on(client, link, user_id)
+            except FloodWaitError:
+                return None
+            if user is not None:
+                return user
+        return None
+
+    @staticmethod
+    def result_links(result: dict) -> list[dict]:
+        """Ссылки на сообщения автора из отчёта — сначала открытые чаты."""
+        links = []
+        for chat in result.get("chats", []):
+            for message in chat.get("messages", [])[:2]:
+                link = parse_message_link(message.get("link") or "")
+                if link:
+                    links.append(link)
+        links.sort(key=lambda link: not isinstance(link["chat"], str))
+        return links[:10]
+
     @staticmethod
     def not_found_text(query: str) -> str:
+        if parse_message_link(query):
+            return (
+                "❌ <b>Не удалось определить автора по ссылке</b>\n\n"
+                "Чат закрыт для аккаунтов поиска, сообщение удалено или это пост канала."
+            )
         if query.startswith("+"):
             why = "Этого номера нет в контактах аккаунта поиска, или человек его скрыл."
         elif query.isdigit():
@@ -601,7 +723,12 @@ class DeepSearchBot:
             )
         return results
 
-    async def deep_search(self, user: User, status=None) -> dict:
+    async def deep_search(self, user: User, status=None, hints=()) -> dict:
+        """Ищет на всех аккаунтах как в одной базе.
+
+        Ключ доступа к человеку у каждого аккаунта свой. Аккаунт, который его не знает,
+        узнаёт его по ссылке на сообщение: присланной или найденной другим аккаунтом.
+        """
         async def progress(text):
             if status:
                 try:
@@ -609,25 +736,53 @@ class DeepSearchBot:
                 except RPCError:
                     pass
 
-        users = {}
-        for client in self.all_user_clients:
+        clients = self.all_user_clients
+        links = list(hints)
+        known, unknown = [], []
+        for client in clients:
             seen = await self.user_on(client, user)
             if seen is not None:
-                users[id(client)] = seen
-        clients = [client for client in self.all_user_clients if id(client) in users]
-        unseen = len(self.all_user_clients) - len(clients)
-        if not clients:  # кэш потерян — ищем с тем, что нашли при распознавании
-            clients = self.all_user_clients[:1]
-            users = {id(client): user for client in clients}
+                known.append((client, seen))
+            else:
+                unknown.append(client)
+        results = []
+        failed = 0
+        unseen = 0
+
+        async def run(client, person):
+            nonlocal failed
+            await progress(f"Сканирую аккаунт {len(results) + failed + 1}/{len(clients)}…")
+            try:
+                result = await SearchRunner(
+                    client, person, max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT, progress=progress,
+                ).run()
+            except (ConnectionError, *AUTH_ERRORS) as error:
+                failed += 1
+                logger.warning("Аккаунт пропущен в поиске: %r", error)
+                return
+            results.append(result)
+            links.extend(self.result_links(result))
+
+        for client, person in known:
+            await run(client, person)
+        for client in unknown:
+            person = await self.learn_user(client, user.id, links)
+            if person is None:
+                unseen += 1
+                continue
+            await run(client, person)
+        if not results and not failed and clients:
+            # Никто не узнал человека заново — ищем с тем, что нашли при распознавании.
             unseen = 0
-        results = await self.run_on_clients(
-            lambda client: SearchRunner(
-                client, users[id(client)], max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
-                progress=progress,
-            ),
-            progress,
-            clients=clients,
-        )
+            await run(clients[0], user)
+        if failed:
+            asyncio.create_task(self.check_clients())
+        if not results:
+            raise ConnectionError("Ни один аккаунт не на связи с Telegram")
+        if failed:
+            results[0].setdefault("notes", []).append(
+                f"Аккаунтов не на связи: {failed} — их группы не проверены."
+            )
         if unseen:
             results[0].setdefault("notes", []).append(
                 f"Аккаунтов, которым этот человек не знаком: {unseen} — их группы не проверены."
@@ -2113,18 +2268,23 @@ class DeepSearchBot:
                 parse_mode="html",
             )
 
-            user = await asyncio.wait_for(self.resolve_user(query), timeout=30)
+            link = parse_message_link(query)
+            if link:
+                user = await asyncio.wait_for(self.user_from_link(link), timeout=45)
+            else:
+                user = await asyncio.wait_for(self.resolve_user(query), timeout=30)
             if not user:
                 await status.edit(self.not_found_text(query), parse_mode="html")
                 return
 
             await status.edit(
-                f"✅ <b>Пользователь найден:</b> {html_escape(fmt_user(user))}\n\n"
+                f"✅ <b>Пользователь найден:</b> {html_escape(fmt_user(user))}\n"
+                f"👤 ID: <code>{user.id}</code>\n\n"
                 "Сканирую чаты… ⏳",
                 parse_mode="html",
             )
 
-            result = await self.deep_search(user, status)
+            result = await self.deep_search(user, status, hints=[link] if link else [])
             parts = self.format_results(result)
 
             try:
