@@ -47,7 +47,9 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "")
-MAX_PER_CHAT = int(os.getenv("MAX_PER_CHAT", "300"))
+MAX_PER_CHAT = int(os.getenv("MAX_PER_CHAT", "1000"))
+# Сколько сообщений на чат показываем в чате; полный список уходит файлом.
+SHOWN_PER_CHAT = 100
 MAX_CHATS = int(os.getenv("MAX_CHATS", "300"))
 BULK_SCAN_LIMIT = int(os.getenv("BULK_SCAN_LIMIT", "5000"))
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "30"))
@@ -878,6 +880,8 @@ class DeepSearchBot:
                 await event.respond(prefix + part, parse_mode="html")
                 await asyncio.sleep(0.4)
 
+            await self.send_export(event, result, "Массовый поиск", "bulk")
+
             conclusion = "Поиск завершён с ограничениями." if result["notes"] else "Поиск завершён!"
             await event.respond(
                 f"<b>{conclusion}</b>\n\n"
@@ -1324,6 +1328,70 @@ class DeepSearchBot:
             logger.exception("Ошибка мониторинга сообщения")
 
     # ------------------------------------------------------------ оформление
+    def needs_export(self, result: dict) -> bool:
+        chats = result.get("chats", [])
+        return (
+            len(chats) > 15
+            or any(chat["count"] > SHOWN_PER_CHAT for chat in chats)
+            or len(result.get("mentions", [])) > 10
+        )
+
+    def export_html(self, title: str, result: dict) -> bytes:
+        rows = [
+            "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            f"<title>{html_escape(title)}</title><style>",
+            "body{font:16px/1.45 system-ui,sans-serif;margin:16px;max-width:860px}",
+            "h2{font-size:18px;margin-top:28px}li{margin:6px 0}time{color:#777;font-size:14px}",
+            "</style></head><body>",
+            f"<h1>{html_escape(title)}</h1>",
+            f"<p>Всего сообщений: {result.get('total_messages', 0)}, "
+            f"чатов: {len(result.get('chats', []))}.</p>",
+        ]
+        for chat in result.get("chats", []):
+            rows.append(f"<h2>{html_escape(chat['name'])} — {chat['count']}</h2><ol>")
+            for message in chat["messages"]:
+                date = message["date"].strftime("%d.%m.%Y %H:%M")
+                text = html_escape(message["text"]).replace("\n", "<br>")
+                who = f"<b>{html_escape(message['user'])}</b> " if message.get("user") else ""
+                link = (
+                    f' <a href="{html_escape(message["link"], quote=True)}">перейти</a>'
+                    if message.get("link") else ""
+                )
+                rows.append(f"<li><time>{date}</time> {who}{text}{link}</li>")
+            rows.append("</ol>")
+        mentions = result.get("mentions", [])
+        if mentions:
+            rows.append(f"<h2>Упоминания — не сообщения автора ({len(mentions)})</h2><ol>")
+            for item in mentions:
+                link = (
+                    f' <a href="{html_escape(item["link"], quote=True)}">перейти</a>'
+                    if item.get("link") else ""
+                )
+                rows.append(
+                    f"<li><b>{html_escape(item['chat'])}</b>: "
+                    f"{html_escape(item['text']).replace(chr(10), '<br>')}{link}</li>"
+                )
+            rows.append("</ol>")
+        rows.append("</body></html>")
+        return "\n".join(rows).encode("utf-8")
+
+    async def send_export(self, event, result: dict, title: str, name: str) -> None:
+        """Если отчёт в чате урезан, присылает полный список сообщений HTML-файлом."""
+        if not self.needs_export(result):
+            return
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")[:40] or "poisk"
+        try:
+            file = BytesIO(self.export_html(title, result))
+            file.name = f"poisk_{safe}.html"
+            await event.respond(
+                f"📄 Все найденные сообщения ({result.get('total_messages', 0)}) — в файле. "
+                "Откройте его, ссылки «перейти» ведут к сообщениям.",
+                file=file, force_document=True,
+            )
+        except Exception:
+            logger.exception("Не удалось отправить файл с результатами")
+
     def format_results(self, result: dict, per_chat: int = 100) -> list[str]:
         user = result["user"]
         header = (
@@ -1370,7 +1438,7 @@ class DeepSearchBot:
                     if message["link"]:
                         lines.append(f'  <a href="{message["link"]}">→ Перейти</a>')
                 if chat["count"] > per_chat:
-                    lines.append(f"… +{chat['count'] - per_chat} ещё")
+                    lines.append(f"… +{chat['count'] - per_chat} ещё — полный список в файле ниже")
                 blocks.append("\n".join(lines) + "\n\n")
             if len(chats) > 15:
                 blocks.append(f"Ещё {len(chats) - 15} групп с результатами не показаны в кратком отчёте.\n\n")
@@ -1421,7 +1489,7 @@ class DeepSearchBot:
                     if message["link"]:
                         lines.append(f'  <a href="{message["link"]}">→ Перейти</a>')
                 if chat["count"] > per_chat:
-                    lines.append(f"… +{chat['count'] - per_chat} ещё")
+                    lines.append(f"… +{chat['count'] - per_chat} ещё — полный список в файле ниже")
                 blocks.append("\n".join(lines) + "\n\n")
             if len(result["chats"]) > 15:
                 blocks.append(f"Ещё {len(result['chats']) - 15} групп с результатами не показаны.\n\n")
@@ -1464,7 +1532,7 @@ class DeepSearchBot:
                     if message["link"]:
                         lines.append(f'  <a href="{message["link"]}">→ Перейти</a>')
                 if chat["count"] > per_chat:
-                    lines.append(f"… +{chat['count'] - per_chat} ещё")
+                    lines.append(f"… +{chat['count'] - per_chat} ещё — полный список в файле ниже")
                 blocks.append("\n".join(lines) + "\n\n")
             if len(result["chats"]) > 15:
                 blocks.append(f"Ещё {len(result['chats']) - 15} групп с результатами не показаны.\n\n")
@@ -1586,6 +1654,8 @@ class DeepSearchBot:
                 await event.respond(prefix + part, parse_mode="html")
                 await asyncio.sleep(0.4)
 
+            await self.send_export(event, result, f"Сообщения {fmt_user(user)}", user.username or str(user.id))
+
             conclusion = "Поиск завершён с ограничениями." if result["notes"] else "Поиск завершён!"
             await event.respond(
                 f"<b>{conclusion}</b>\n\n"
@@ -1651,6 +1721,8 @@ class DeepSearchBot:
                 )
                 await event.respond(prefix + part, parse_mode="html")
                 await asyncio.sleep(0.4)
+
+            await self.send_export(event, result, f"Фраза: {phrase}", "phrase")
 
             conclusion = "Поиск завершён с ограничениями." if result["notes"] else "Поиск завершён!"
             await event.respond(

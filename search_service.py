@@ -20,6 +20,11 @@ FLOOD_PAUSE_TOTAL = 240
 # Закрытое обсуждение читаем через комментарии к последним постам канала.
 COMMENT_POSTS = 20
 COMMENTS_PER_POST = 500
+# Сколько чатов проверяем одновременно: быстрее, но без лишних флуд-лимитов.
+SCAN_WORKERS = 4
+# Обсуждения ищем у всех каналов из подписок, а у найденных вне подписок — у первых N.
+EXTERNAL_DISCUSSIONS = 40
+SEARCH_SECONDS = 600
 PUBLIC_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/([0-9]+))?/?")
 RESERVED = {"joinchat", "share", "proxy", "socks", "addstickers", "addemoji", "invoice"}
 
@@ -104,6 +109,7 @@ class BaseRunner:
         self.retry_after = 0
         self.last_progress = 0
         self.paused = 0
+        self.elapsed = 0
 
     def note(self, text):
         if text not in self.notes:
@@ -136,6 +142,24 @@ class BaseRunner:
             except FloodWaitError as error:
                 if not await self.pause(error):
                     raise
+
+    async def parallel(self, items, handle, workers=SCAN_WORKERS, deadline=None):
+        """Обрабатывает items в несколько потоков. handle возвращает True, чтобы остановить всё."""
+        queue = list(items)
+        state = {"next": 0, "stop": False}
+
+        async def worker():
+            while not state["stop"] and state["next"] < len(queue):
+                if deadline is not None and time.monotonic() > deadline:
+                    self.note("Достигнут предел 10 минут; показана уже найденная часть.")
+                    state["stop"] = True
+                    break
+                index = state["next"]
+                state["next"] += 1
+                if await handle(index, queue[index]):
+                    state["stop"] = True
+
+        await asyncio.gather(*(worker() for _ in range(max(1, workers))))
 
     async def request(self, request, label):
         try:
@@ -286,16 +310,22 @@ class SearchRunner(BaseRunner):
 
     async def discussions(self, followed):
         """Добавляет группы обсуждений каналов: из подписок или найденных вне них."""
+        channels = []
         for key, chat in list(self.chats.items()):
             entity = chat["entity"]
             if not isinstance(entity, types.Channel) or not entity.broadcast:
                 continue
             if (key in self.joined) != followed or chat.get("linked_checked"):
                 continue
-            if self.retry_after:
-                break
             chat["linked_checked"] = True
-            await self.notify(f"Ищу обсуждения каналов. Источников: {len(self.chats)}…")
+            channels.append(entity)
+        if not followed:
+            channels = channels[:EXTERNAL_DISCUSSIONS]
+
+        async def handle(index, entity):
+            await self.notify(
+                f"Ищу обсуждения каналов: {index + 1}/{len(channels)}. Источников: {len(self.chats)}…"
+            )
             full = await self.request(
                 functions.channels.GetFullChannelRequest(channel=entity),
                 "Обсуждения каналов",
@@ -307,6 +337,9 @@ class SearchRunner(BaseRunner):
                         found = self.add_chat(linked, "discussion", followed=followed)
                         if found is not None:
                             found.setdefault("parent", entity)
+            return bool(self.retry_after)
+
+        await self.parallel(channels, handle)
 
     async def public_posts(self):
         query = f"@{self.user.username}"
@@ -472,61 +505,78 @@ class SearchRunner(BaseRunner):
             "notes": list(self.notes), "retry_after": self.retry_after,
         }
 
-    async def run(self):
+    def scannable(self, chat):
+        """В постах канала нет автора-пользователя, если канал не показывает профили авторов."""
+        entity = chat["entity"]
+        if not (isinstance(entity, types.Channel) and entity.broadcast):
+            return True
+        return chat["source"] == "profile" or bool(getattr(entity, "signature_profiles", False))
+
+    async def scan_one(self, key, chat):
+        """Проверяет один чат. True — длинный лимит Telegram, поиск надо остановить."""
         try:
-            async with asyncio.timeout(600):
+            await self.call(lambda: self.scan_chat(chat), 30)
+            self.checked += 1
+            self.external_checked += int(key not in self.joined)
+        except FloodWaitError:
+            return True
+        except ChannelPrivateError:
+            logger.info("Проверка группы: ChannelPrivateError")
+            if chat.get("followed") and chat.get("parent") is not None:
+                return not await self.scan_closed_discussion(key, chat)
+            self.skipped += 1
+        except (RPCError, ValueError, asyncio.TimeoutError) as error:
+            self.skipped += 1
+            logger.info("Проверка группы: %s", type(error).__name__)
+        await asyncio.sleep(0.2)
+        return False
+
+    async def run(self):
+        started = time.monotonic()
+        deadline = started + SEARCH_SECONDS
+        try:
+            async with asyncio.timeout(SEARCH_SECONDS + 60):
                 try:
                     async with asyncio.timeout(180):
                         await self.discover()
                 except asyncio.TimeoutError:
                     self.note("Время обнаружения источников истекло; проверяю уже найденные.")
-                items = sorted(self.chats.items(), key=lambda item: self.priority(*item))
+                items = sorted(
+                    ((key, chat) for key, chat in self.chats.items() if self.scannable(chat)),
+                    key=lambda item: self.priority(*item),
+                )
                 if len(items) > self.max_chats:
                     self.note(f"За один поиск проверяется не более {self.max_chats} групп; охват неполный.")
-                for index, (key, chat) in enumerate(items[:self.max_chats], 1):
-                    stop = False
+                items = items[:self.max_chats]
+
+                async def handle(index, item):
                     await self.notify(
-                        f"Проверяю группы: {index}/{min(len(items), self.max_chats)}. "
+                        f"Проверяю группы: {index + 1}/{len(items)}. "
                         f"Найдено сообщений: {sum(len(c['messages']) for c in self.chats.values())}."
                     )
-                    try:
-                        await self.call(lambda: self.scan_chat(chat), 30)
-                        self.checked += 1
-                        self.external_checked += int(key not in self.joined)
-                    except FloodWaitError:
-                        break
-                    except ChannelPrivateError:
-                        logger.info("Проверка группы: ChannelPrivateError")
-                        if chat.get("followed") and chat.get("parent") is not None:
-                            stop = not await self.scan_closed_discussion(key, chat)
-                        else:
-                            self.skipped += 1
-                    except (RPCError, ValueError, asyncio.TimeoutError) as error:
-                        self.skipped += 1
-                        logger.info("Проверка группы: %s", type(error).__name__)
-                    if stop:
-                        break
-                    await asyncio.sleep(0.2)
+                    return await self.scan_one(*item)
+
+                await self.parallel(items, handle, deadline=deadline)
         except asyncio.TimeoutError:
             self.note("Достигнут предел 10 минут; показана уже найденная часть.")
+        self.elapsed = int(time.monotonic() - started)
         if self.skipped:
             self.note(f"Не удалось проверить групп: {self.skipped}.")
         if self.closed:
             names = ", ".join(self.closed[:3]) + ("…" if len(self.closed) > 3 else "")
             self.note(
                 f"Закрытые обсуждения каналов из подписок: {len(self.closed)} ({names}). "
-                "Закрытые обсуждения каналов из подписок: {len(self.closed)} ({names}). "
                 f"Там проверены комментарии к последним {COMMENT_POSTS} постам. "
                 "Вступите в группу обсуждения, чтобы бот искал по всей истории."
             )
         result = self.result()
         logger.info(
             "Поиск %s: источников %d (своих %d, обсуждений подписок %d), проверено %d, "
-            "пропущено %d, закрытых %d, ожидание лимитов %d с, стоп %d с, найдено %d в %d чатах",
+            "пропущено %d, закрытых %d, ожидание лимитов %d с, стоп %d с, найдено %d в %d чатах за %d с",
             self.user.id, len(self.chats), len(self.joined),
             sum(1 for c in self.chats.values() if c.get("followed")),
             self.checked, self.skipped, len(self.closed), self.paused, self.retry_after,
-            result["total_messages"], len(result["chats"]),
+            result["total_messages"], len(result["chats"]), self.elapsed,
         )
         return result
 
