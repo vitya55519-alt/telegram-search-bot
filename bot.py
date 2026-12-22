@@ -400,12 +400,10 @@ class DeepSearchBot:
     @staticmethod
     def public_text() -> str:
         return (
-            "👋 Привет. Пришлите одно из:\n"
-            "• <code>@nickname</code> — ник человека\n"
-            "• <code>123456789</code> — его ID\n"
-            "• <code>+7 999 123-45-67</code> — телефон\n\n"
-            "И я найду его сообщения в группах.\n"
-            "Поиск по фразе: <code>/web фраза</code>"
+            "Пришлите одно из:\n"
+            "• <code>123456789</code> — ID\n"
+            "• <code>@username</code> — юзернейм\n"
+            "• <code>+79991234567</code> — телефон"
         )
 
     def can_search(self, event) -> bool:
@@ -522,25 +520,68 @@ class DeepSearchBot:
 
     # --------------------------------------------------------------- сервис
     async def resolve_user(self, query: str) -> Optional[User]:
-        client = self.all_user_clients[0]
-        try:
-            if query.startswith("+"):
-                digits = "".join(ch for ch in query if ch.isdigit())
-                contacts = await client(functions.contacts.GetContactsRequest(hash=0))
-                for candidate in contacts.users:
+        """Ищет человека по нику, ID или телефону.
+
+        По ID и телефону Telegram отдаёт только знакомых аккаунту людей (общий чат, контакты),
+        поэтому пробуем каждый подключённый аккаунт по очереди.
+        """
+        clients = self.all_user_clients
+        if query.startswith("+"):
+            digits = "".join(ch for ch in query if ch.isdigit())
+            for client in clients:
+                try:
+                    contacts = await client(functions.contacts.GetContactsRequest(hash=0))
+                except FloodWaitError:
+                    raise
+                except RPCError:
+                    continue
+                for candidate in getattr(contacts, "users", []):
                     if candidate.phone and candidate.phone == digits:
                         return candidate
-                return None
-            entity = await client.get_entity(int(query) if query.isdigit() else query)
-            return entity if isinstance(entity, User) else None
-        except FloodWaitError:
-            raise
-        except ValueError:
             return None
+        target = int(query) if query.isdigit() else query
+        for client in (clients if query.isdigit() else clients[:1]):
+            try:
+                entity = await client.get_entity(target)
+            except FloodWaitError:
+                raise
+            except (ValueError, RPCError):
+                continue
+            if isinstance(entity, User):
+                return entity
+        return None
 
-    async def run_on_clients(self, make_runner, progress) -> list[dict]:
+    async def user_on(self, client, user: User) -> Optional[User]:
+        """Тот же человек глазами этого аккаунта: ключ доступа у каждого аккаунта свой."""
+        for target in (user.id, user.username):
+            if not target:
+                continue
+            try:
+                entity = await client.get_entity(target)
+            except FloodWaitError:
+                return None
+            except (ValueError, RPCError):
+                continue
+            if isinstance(entity, User):
+                return entity
+        return None
+
+    @staticmethod
+    def not_found_text(query: str) -> str:
+        if query.startswith("+"):
+            why = "Этого номера нет в контактах аккаунта поиска, или человек его скрыл."
+        elif query.isdigit():
+            why = (
+                "По ID Telegram показывает только тех, с кем у аккаунта поиска есть общий чат. "
+                "Пришлите @username, если он есть."
+            )
+        else:
+            why = "Проверьте юзернейм."
+        return f"❌ <b>Пользователь не найден</b>\n\n{why}"
+
+    async def run_on_clients(self, make_runner, progress, clients=None) -> list[dict]:
         """Запускает поиск на каждом аккаунте; недоступный аккаунт пропускается."""
-        clients = self.all_user_clients
+        clients = self.all_user_clients if clients is None else clients
         results = []
         failed = 0
         for index, client in enumerate(clients, 1):
@@ -568,13 +609,29 @@ class DeepSearchBot:
                 except RPCError:
                     pass
 
+        users = {}
+        for client in self.all_user_clients:
+            seen = await self.user_on(client, user)
+            if seen is not None:
+                users[id(client)] = seen
+        clients = [client for client in self.all_user_clients if id(client) in users]
+        unseen = len(self.all_user_clients) - len(clients)
+        if not clients:  # кэш потерян — ищем с тем, что нашли при распознавании
+            clients = self.all_user_clients[:1]
+            users = {id(client): user for client in clients}
+            unseen = 0
         results = await self.run_on_clients(
             lambda client: SearchRunner(
-                client, user, max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
+                client, users[id(client)], max_chats=MAX_CHATS, per_chat=MAX_PER_CHAT,
                 progress=progress,
             ),
             progress,
+            clients=clients,
         )
+        if unseen:
+            results[0].setdefault("notes", []).append(
+                f"Аккаунтов, которым этот человек не знаком: {unseen} — их группы не проверены."
+            )
         merged = self.merge_user_results(results)
         self.next_search_at = time.monotonic() + merged.get("retry_after", 0)
         return merged
@@ -2058,11 +2115,7 @@ class DeepSearchBot:
 
             user = await asyncio.wait_for(self.resolve_user(query), timeout=30)
             if not user:
-                await status.edit(
-                    "❌ <b>Пользователь не найден</b>\n\n"
-                    "Проверьте ник, номер или ID.",
-                    parse_mode="html",
-                )
+                await status.edit(self.not_found_text(query), parse_mode="html")
                 return
 
             await status.edit(
