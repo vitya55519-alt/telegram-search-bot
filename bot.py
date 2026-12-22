@@ -1205,6 +1205,7 @@ class DeepSearchBot:
             logger.exception("Не удалось сохранить аккаунт")
             saved = False
         self.attach(client, me)
+        logger.info("Аккаунт подключён через бота: %s (сохранён: %s)", fmt_user(me), saved)
         text = (
             f"✅ Аккаунт <b>{html_escape(fmt_user(me))}</b> подключён.\n\n"
             "Теперь просто пришлите <code>@ник</code>, ID или телефон — я найду сообщения."

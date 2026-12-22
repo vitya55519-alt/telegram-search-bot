@@ -82,6 +82,8 @@ class FakeClient:
         self.scan_calls = []
         self.entity_calls = []
         self.message_calls = []
+        self.fail_once = {}
+        self.replies = {}
         self.defaults = {
             CHECK: quota(), POSTS: page(), CONTACTS: contacts(),
             PROFILE: SimpleNamespace(
@@ -125,6 +127,13 @@ class FakeClient:
         key = utils.get_peer_id(entity)
 
         async def iterate():
+            if kwargs.get("reply_to") is not None:
+                for item in self.replies.get((key, kwargs["reply_to"]), [])[:kwargs["limit"]]:
+                    yield item
+                return
+            once = self.fail_once.pop(key, None)
+            if once is not None:
+                raise once
             # Deliberately do not emulate sender filtering: the runner must also
             # verify each returned message's actual author, not trust the server.
             for item in self.histories.get(key, [])[:kwargs["limit"]]:
@@ -492,7 +501,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["total_messages"], 2)
         self.assertFalse(result["chats"][0]["limited"])
 
-    async def test_max_chats_interleaves_external_and_joined_sources(self):
+    async def test_max_chats_scans_own_groups_before_external_sources(self):
         public, private, extra = channel(160), group(161), channel(162, "extra_public")
         self.runner = search_service.SearchRunner(self.client, self.user, max_chats=2)
         self.client.dialogs = [private]
@@ -504,8 +513,49 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["external_checked"], 1)
         self.assertEqual(result["external_found"], 2)
         self.assertEqual([utils.get_peer_id(e) for e, _ in self.client.scan_calls],
-                         [utils.get_peer_id(public), utils.get_peer_id(private)])
+                         [utils.get_peer_id(private), utils.get_peer_id(public)])
         self.assertTrue(result["notes"])
+
+    async def test_groups_and_followed_discussions_go_before_channels(self):
+        followed = channel(190, "my_channel", broadcast=True, left=False)
+        discussion = channel(191, None)  # закрытое обсуждение, аккаунт в нём не состоит
+        outside = channel(192, "outside_news", broadcast=True)
+        own = group(193)
+        self.client.dialogs = [followed, own]
+        self.client.respond(CONTACTS, contacts([outside]))
+        self.client.respond(FULL_CHANNEL, SimpleNamespace(
+            full_chat=SimpleNamespace(linked_chat_id=discussion.id), chats=[followed, discussion],
+        ), SimpleNamespace(full_chat=SimpleNamespace(linked_chat_id=None), chats=[]))
+        self.history(discussion, message(discussion, text="комментарий под постом"))
+        result = await self.runner.run()
+        order = [utils.get_peer_id(e) for e, _ in self.client.scan_calls]
+        self.assertEqual(set(order[:2]), {utils.get_peer_id(discussion), utils.get_peer_id(own)})
+        self.assertEqual(order[2:], [utils.get_peer_id(followed), utils.get_peer_id(outside)])
+        self.assertEqual(result["total_messages"], 1)
+        self.assertEqual(result["chats"][0]["source"], "discussion")
+
+    async def test_closed_followed_discussion_asks_to_join_instead_of_failing(self):
+        followed = channel(195, "my_channel", broadcast=True, left=False)
+        discussion = channel(196, None)
+        self.client.dialogs = [followed]
+        self.client.respond(FULL_CHANNEL, SimpleNamespace(
+            full_chat=SimpleNamespace(linked_chat_id=discussion.id), chats=[followed, discussion],
+        ))
+        self.client.fail_once[utils.get_peer_id(discussion)] = ChannelPrivateError(request=None)
+        post = message(followed, 50, sender=None, text="пост",
+                       replies=types.MessageReplies(replies=2, replies_pts=1))
+        quiet = message(followed, 51, sender=None, text="пост без комментариев")
+        self.history(followed, quiet, post)
+        self.client.replies[(utils.get_peer_id(followed), 50)] = [
+            message(discussion, 7, text="мой комментарий"),
+            message(discussion, 8, sender=99, text="чужой"),
+        ]
+        result = await self.runner.run()
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(result["total_messages"], 1)
+        self.assertEqual(result["chats"][0]["messages"][0]["link"],
+                         "https://t.me/my_channel/50?comment=7")
+        self.assertTrue(any("Вступите" in note and discussion.title in note for note in result["notes"]))
 
     async def test_exhausted_nonfree_quota_never_searches_or_pays_but_other_sources_continue(self):
         private = group()
@@ -688,12 +738,45 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["checked"], 1)
         self.assertTrue(result["notes"])
 
+    async def test_short_floodwait_during_scan_is_waited_out_and_search_continues(self):
+        groups = [group(ident) for ident in range(300, 312)]
+        self.client.dialogs = groups
+        for entity in groups:
+            self.history(entity, message(entity))
+        self.client.fail_once[utils.get_peer_id(groups[3])] = FloodWaitError(request=None, capture=4)
+        result = await self.runner.run()
+        self.assertEqual(result["total_messages"], 12)
+        self.assertEqual(result["checked"], 12)
+        self.assertEqual(result["retry_after"], 0)
+        self.sleep.assert_any_await(5)
+        self.assertFalse(any("остановил" in note for note in result["notes"]))
+
+    async def test_short_floodwait_in_discovery_retries_request(self):
+        public = channel()
+        self.client.respond(CONTACTS, FloodWaitError(request=None, capture=25), contacts([public]))
+        self.history(public, message(public))
+        result = await self.runner.run()
+        self.assertEqual(len(self.client.requests_of(CONTACTS)), 2)
+        self.assertEqual(result["total_messages"], 1)
+        self.sleep.assert_any_await(26)
+
+    async def test_repeated_short_floodwaits_stop_after_total_budget(self):
+        groups = [group(ident) for ident in range(320, 330)]
+        self.client.dialogs = groups
+        for entity in groups:
+            self.history(entity, FloodWaitError(request=None, capture=50))
+        result = await self.runner.run()
+        waited = sum(call.args[0] for call in self.sleep.await_args_list if call.args[0] > 1)
+        self.assertLessEqual(waited, search_service.FLOOD_PAUSE_TOTAL)
+        self.assertEqual(result["retry_after"], 50)
+        self.assertEqual(result["checked"], 0)
+
     async def test_floodwait_during_public_discovery_still_scans_found_sources(self):
         public = channel()
         self.client.respond(POSTS, page([message(public)], [public]),
-                            FloodWaitError(request=None, capture=37))
+                            FloodWaitError(request=None, capture=137))
         result = await self.runner.run()
-        self.assertEqual(result["retry_after"], 37)
+        self.assertEqual(result["retry_after"], 137)
         self.assertEqual(result["total_messages"], 1)
         self.assertEqual(result["checked"], 1)
         self.assertEqual(len(self.client.requests_of(POSTS)), 2)
@@ -703,10 +786,10 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_floodwait_during_scan_keeps_partial_messages_and_stops_next_chat(self):
         first, second = group(180), group(181)
         self.client.dialogs = [first, second]
-        self.history(first, message(first), FloodWaitError(request=None, capture=29))
+        self.history(first, message(first), FloodWaitError(request=None, capture=129))
         self.history(second, message(second))
         result = await self.runner.run()
-        self.assertEqual(result["retry_after"], 29)
+        self.assertEqual(result["retry_after"], 129)
         self.assertEqual(result["total_messages"], 1)
         self.assertEqual(result["checked"], 0)
         self.assertEqual(result["skipped"], 0)
@@ -715,9 +798,9 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_floodwait_resolving_web_source_is_not_retried(self):
         self.indexed.return_value = [("public_news", 1), ("other_news", 1)]
-        self.client.entities["@public_news"] = FloodWaitError(request=None, capture=19)
+        self.client.entities["@public_news"] = FloodWaitError(request=None, capture=119)
         result = await self.runner.run()
-        self.assertEqual(result["retry_after"], 19)
+        self.assertEqual(result["retry_after"], 119)
         self.assertEqual(self.client.entity_calls, ["@public_news"])
         self.assertEqual(self.client.message_calls, [])
         self.sleep.assert_not_awaited()
@@ -725,9 +808,9 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_floodwait_fetching_indexed_message_keeps_earlier_seed_without_retry(self):
         public = channel()
         self.web(public, message(public, 1), message(public, 2), message(public, 3))
-        self.client.posts[(utils.get_peer_id(public), 2)] = FloodWaitError(request=None, capture=23)
+        self.client.posts[(utils.get_peer_id(public), 2)] = FloodWaitError(request=None, capture=123)
         result = await self.runner.run()
-        self.assertEqual(result["retry_after"], 23)
+        self.assertEqual(result["retry_after"], 123)
         self.assertEqual(result["total_messages"], 1)
         self.assertEqual(len(self.client.message_calls), 2)
         self.assertEqual(len(self.client.scan_calls), 1)
