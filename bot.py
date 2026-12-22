@@ -32,6 +32,7 @@ from telethon.tl.types.auth import (
 from accounts import create_client, load_accounts
 from monitor import ChatMonitor, parse_chat_refs
 from search_service import SearchRunner, PhraseSearchRunner, BulkSearchRunner, message_link
+from sense_filter import SenseFilter
 from storage import Storage
 
 logging.basicConfig(
@@ -86,6 +87,8 @@ HELP_TEXT = (
     "• <code>/web фраза</code> — поиск по фразе в открытых группах/каналах\n"
     "• <code>/addwords слова</code> — добавить слова для мониторинга (или .txt файл)\n"
     "• <code>/words</code> — показать список слов\n"
+    "  Правило со смыслом: <code>ручк* + паркер* перо* - двер*</code> (* — любые окончания)\n"
+    "  С ИИ-проверкой: <code>ручк* ? ручка для письма, не дверная</code>\n"
     "• <code>/delword слово</code> — удалить слово\n"
     "• <code>/clearwords</code> — очистить список\n"
     "• <code>/addchats ссылки</code> — добавить чаты в базу мониторинга (или .txt файл)\n"
@@ -151,6 +154,7 @@ class DeepSearchBot:
         self.pending_logins = {}
         self.pending_input = {}
         self.recent_alerts = {}
+        self.sense = SenseFilter()
         self.watchdog_task = None
         self.monitor = ChatMonitor(
             self.storage, lambda: self.all_user_clients, self.alert_message, lambda: self.busy,
@@ -328,6 +332,10 @@ class DeepSearchBot:
         logger.info(
             "Слов для мониторинга: %s, чатов в базе: %s", len(self.watch_words), len(self.monitor.chats)
         )
+        if self.sense.enabled:
+            logger.info("ИИ-фильтр: включён, модель %s", self.sense.model)
+        else:
+            logger.info("ИИ-фильтр: выключен, нет NANOGPT_API_KEY")
 
         self.bot.add_event_handler(self.cmd_start, events.NewMessage(pattern=r"^/start"))
         self.bot.add_event_handler(self.cmd_help, events.NewMessage(pattern=r"^/help"))
@@ -646,14 +654,118 @@ class DeepSearchBot:
                     words.append(token)
         return words
 
-    def match_words(self, text: str) -> Optional[str]:
+    @staticmethod
+    def parse_word_entries(text: str) -> list[str]:
+        """Слова и правила из текста.
+
+        Строка без «+» и «-» — отдельные слова через пробел или запятую.
+        Строка с ними — одно правило: «ручк* + паркер* перо* - двер*»: слово (или фраза),
+        после «+» — слова, одно из которых должно быть рядом, после «-» — слова-исключения.
+        После «?» — описание смысла для ИИ-проверки: «ручк* ? ручка для письма, не дверная».
+        """
+        entries = []
+        for raw in (text or "").splitlines():
+            rule_part, _, sense = raw.partition("?")
+            line = rule_part.lower().replace(",", " ").strip()
+            sense = " ".join(sense.split())[:300]
+            if not line:
+                continue
+            if sense or re.search(r"(?:^|\s)[+-]", line):
+                main, plus, minus = DeepSearchBot.parse_rule(line)
+                if main:
+                    entries.append(DeepSearchBot.format_rule(main, plus, minus, sense))
+                continue
+            entries.extend(token for token in line.split() if token)
+        return entries
+
+    @staticmethod
+    def rule_sense(entry: str) -> str:
+        """Описание смысла после «?» или пустая строка."""
+        return entry.partition("?")[2].strip()
+
+    @staticmethod
+    def parse_rule(entry: str) -> tuple[str, list[str], list[str]]:
+        main, plus, minus = [], [], []
+        target = main
+        for token in entry.partition("?")[0].split():
+            if token in ("+", "-"):
+                target = plus if token == "+" else minus
+                continue
+            if token[0] in "+-":
+                target = plus if token[0] == "+" else minus
+                token = token[1:]
+            target.append(token)
+        return " ".join(main), plus, minus
+
+    @staticmethod
+    def format_rule(main: str, plus: list[str], minus: list[str], sense: str = "") -> str:
+        text = main
+        if plus:
+            text += " + " + " ".join(dict.fromkeys(plus))
+        if minus:
+            text += " - " + " ".join(dict.fromkeys(minus))
+        if sense:
+            text += " ? " + sense
+        return text
+
+    @staticmethod
+    def term_regex(term: str) -> str:
+        """«ручк*» — любые окончания, фраза — слова подряд, е и ё не различаются."""
+        parts = []
+        for word in term.split():
+            body = re.escape(word.rstrip("*"))
+            body = re.sub("[её]", "[её]", body)
+            parts.append(body + (r"\w*" if word.endswith("*") else ""))
+        return r"(?<!\w)" + r"\s+".join(parts) + r"(?!\w)"
+
+    def term_found(self, term: str, text: str) -> bool:
+        cache = self.__dict__.setdefault("_term_cache", {})
+        pattern = cache.get(term)
+        if pattern is None:
+            pattern = cache[term] = re.compile(self.term_regex(term), re.IGNORECASE)
+        return bool(pattern.search(text))
+
+    def matching_entries(self, text: str):
+        """Слова и правила из списка, которые подходят к тексту (без ИИ-проверки)."""
         if not text or not self.watch_words:
-            return None
-        for word in self.watch_words:
-            pattern = r"(?i)(?<!\w)" + re.escape(word) + r"(?!\w)"
-            if re.search(pattern, text):
-                return word
-        return None
+            return
+        for entry in self.watch_words:
+            main, plus, minus = self.parse_rule(entry)
+            if not main or not self.term_found(main, text):
+                continue
+            if plus and not any(self.term_found(word, text) for word in plus):
+                continue
+            if any(self.term_found(word, text) for word in minus):
+                continue
+            yield entry
+
+    def match_words(self, text: str) -> Optional[str]:
+        """Первое слово или правило из списка, которое подходит к тексту."""
+        return next(self.matching_entries(text), None)
+
+    async def confirm_sense(self, entries: list[str], text: str) -> tuple[Optional[str], str]:
+        """Первое правило, подходящее по смыслу, и пометка для уведомления.
+
+        Правила без «?» подходят сразу. С «?» — спрашиваем ИИ; если ИИ не ответил,
+        уведомление всё равно приходит, с пометкой.
+        """
+        for entry in entries:
+            sense = self.rule_sense(entry)
+            if not sense:
+                return entry, ""
+            if not self.sense.enabled:
+                return entry, "🤖 ИИ-проверка выключена: нет ключа NANOGPT_API_KEY"
+            verdict, reason = await self.sense.check(sense, self.parse_rule(entry)[0], text)
+            logger.info(
+                "ИИ-фильтр: %s — %s",
+                self.parse_rule(entry)[0],
+                {True: "подходит", False: "не подходит", None: reason}[verdict],
+            )
+            if verdict:
+                return entry, "🤖 ИИ: подходит по смыслу"
+            if verdict is None:
+                return entry, f"🤖 ИИ не проверил ({reason}) — посмотрите сами"
+        return None, ""
 
     async def load_legacy_watch_words(self, client) -> list[str]:
         """Старый формат: список слов в «Избранном» аккаунта-сканера."""
@@ -699,7 +811,7 @@ class DeepSearchBot:
         content = await self.read_text_document(event)
         if content is None:
             return
-        words = [w for w in self.parse_words(text) + self.parse_words(content) if w]
+        words = self.parse_word_entries(f"{text}\n{content}")
         if not words:
             await event.respond(
                 "Не найдены слова.\n"
@@ -708,13 +820,22 @@ class DeepSearchBot:
                 parse_mode="html",
             )
             return
-        existing = set(self.watch_words)
-        added = [w for w in dict.fromkeys(words) if w not in existing]
-        self.watch_words = sorted(set(self.watch_words) | set(words))
+        # Новое правило для того же слова заменяет старое.
+        by_main = {self.parse_rule(entry)[0]: entry for entry in self.watch_words}
+        added = []
+        for entry in words:
+            main = self.parse_rule(entry)[0]
+            if by_main.get(main) != entry:
+                added.append(entry)
+            by_main[main] = entry
+        self.watch_words = sorted(set(by_main.values()))
         await self.save_watch_words()
+        note = ""
+        if any(self.rule_sense(entry) for entry in added) and not self.sense.enabled:
+            note = "\n\n⚠️ Для правил с «?» нужен ключ NANOGPT_API_KEY. Пока его нет, придут все сообщения со словом."
         await event.respond(
             f"Добавлено слов: <b>{len(added)}</b>.\n"
-            f"Всего в списке: <b>{len(self.watch_words)}</b>.",
+            f"Всего в списке: <b>{len(self.watch_words)}</b>.{note}",
             parse_mode="html",
         )
 
@@ -744,8 +865,9 @@ class DeepSearchBot:
             await event.respond("Напишите так: <code>/delword слово</code>", parse_mode="html")
             return
         word = parts[1].strip().lower()
-        if word in self.watch_words:
-            self.watch_words.remove(word)
+        kept = [e for e in self.watch_words if e != word and self.parse_rule(e)[0] != word]
+        if len(kept) != len(self.watch_words):
+            self.watch_words = kept
             await self.save_watch_words()
             await event.respond(f"Слово <code>{html_escape(word)}</code> удалено.", parse_mode="html")
         else:
@@ -760,6 +882,11 @@ class DeepSearchBot:
         await event.respond("Список слов очищен.")
 
     # ------------------------------------------------------- база чатов
+    def sense_status(self) -> str:
+        if not self.sense.enabled:
+            return "ИИ-проверка выключена, нет ключа NANOGPT_API_KEY"
+        return f"ИИ-проверка включена ({html_escape(self.sense.model)})"
+
     def monitor_text(self) -> str:
         chats, words = len(self.monitor.chats), len(self.watch_words)
         lines = [
@@ -768,6 +895,9 @@ class DeepSearchBot:
             "Когда в чате из базы появляется сообщение со словом из списка, бот присылает его сюда "
             "со ссылкой. Чаты, где ваш аккаунт состоит, — сразу; открытые чаты, где не состоит, — "
             "в течение минуты, без вступления.",
+            f"\n💬 Комментарии каналов, на которые подписан аккаунт: обсуждений без вступления "
+            f"<b>{len(self.monitor.discussions)}</b>, проверяются каждые 2–10 минут.",
+            f"\n🤖 {self.sense_status()}.",
         ]
         if not words:
             lines.append("\n⚠️ Список слов пуст — пока бот ничего не присылает.")
@@ -790,6 +920,16 @@ class DeepSearchBot:
         else:
             text = (
                 "Пришлите слова — через пробел, запятую или с новой строки, можно .txt файлом.\n\n"
+                "<b>*</b> в конце — любые окончания: <code>ручк*</code> найдёт «ручка», «ручку», «ручки».\n\n"
+                "<b>Чтобы отличать смысл</b>, напишите правило одной строкой: слово, после <b>+</b> — "
+                "слова, одно из которых должно быть в сообщении, после <b>-</b> — слова, при которых "
+                "сообщение не нужно:\n"
+                "<code>ручк* + паркер* parker* перо* пишет* чернил* стержн* - двер* замок* фурнитур*</code>\n"
+                "Так придут сообщения о ручке-паркере и не придут о дверной ручке.\n\n"
+                "<b>Смысл проверит ИИ</b>, если после <b>?</b> описать словами, что нужно:\n"
+                "<code>ручк* ? ручка для письма, например Parker, а не дверная</code>\n"
+                "Каждое сообщение со словом «ручк*» нейросеть прочитает и пропустит только подходящие. "
+                f"Сейчас: {self.sense_status()}.\n\n"
                 "Отмена — /cancel"
             )
         await event.respond(text, parse_mode="html")
@@ -1502,18 +1642,21 @@ class DeepSearchBot:
             logger.exception("Ошибка мониторинга сообщения")
 
     @staticmethod
-    def highlight(text: str, word: str) -> str:
-        escaped = html_escape(text)
-        pattern = r"(?i)(?<!\w)(" + re.escape(html_escape(word)) + r")(?!\w)"
-        return re.sub(pattern, r"<b>\1</b>", escaped)
+    def highlight(text: str, term: str) -> str:
+        """Экранирует текст и выделяет жирным найденное слово правила."""
+        regex = DeepSearchBot.term_regex(html_escape(term))
+        return re.sub("(" + regex + ")", r"<b>\1</b>", html_escape(text), flags=re.IGNORECASE)
 
-    async def alert_message(self, chat, message, chat_id: Optional[int] = None) -> bool:
+    async def alert_message(
+        self, chat, message, chat_id: Optional[int] = None,
+        link: Optional[str] = None, title: Optional[str] = None,
+    ) -> bool:
         """Присылает админу сообщение со словом из списка. True — уведомление отправлено."""
         text = (getattr(message, "message", None) or "").strip()
         if not text or not self.watch_words:
             return False
-        matched = self.match_words(text)
-        if not matched:
+        entries = list(self.matching_entries(text))
+        if not entries:
             return False
         chat_id = chat_id if chat_id is not None else utils.get_peer_id(chat)
         alert_key = (chat_id, message.id)
@@ -1523,14 +1666,18 @@ class DeepSearchBot:
         self.recent_alerts[alert_key] = now
         if len(self.recent_alerts) > 2000:
             self.recent_alerts = {k: v for k, v in self.recent_alerts.items() if now - v < 600}
+        matched, note = await self.confirm_sense(entries, text)
+        if not matched:
+            return False
         try:
             sender = await message.get_sender()
         except Exception:
             sender = None
         sender_id = getattr(message, "sender_id", None)
-        chat_name = getattr(chat, "title", None) or (fmt_user(chat) if chat else "неизвестно")
+        chat_name = title or getattr(chat, "title", None) or (fmt_user(chat) if chat else "неизвестно")
         sender_name = fmt_user(sender) if sender else str(sender_id or "—")
-        link = message_link(chat, message) if isinstance(chat, Channel) else None
+        if link is None and isinstance(chat, Channel):
+            link = message_link(chat, message)
         short = text[:600] + ("…" if len(text) > 600 else "")
         alert = (
             f"⚠️ <b>Слово из списка:</b> <code>{html_escape(matched)}</code>\n"
@@ -1538,8 +1685,10 @@ class DeepSearchBot:
             f"👤 <b>Автор:</b> {html_escape(sender_name)}"
             + (f" (ID: <code>{sender_id}</code>)" if sender_id else "") + "\n"
             f"🕐 <b>Время:</b> <code>{message.date.strftime('%d.%m.%Y %H:%M')}</code>\n\n"
-            f"{self.highlight(short, matched)}"
+            f"{self.highlight(short, self.parse_rule(matched)[0])}"
         )
+        if note:
+            alert += f"\n\n<i>{html_escape(note)}</i>"
         if link:
             alert += f'\n\n<a href="{html_escape(link, quote=True)}">→ Перейти к сообщению</a>'
         await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)

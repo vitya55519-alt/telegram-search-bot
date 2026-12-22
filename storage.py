@@ -99,6 +99,16 @@ class Storage:
                 chat["last_id"] = max(chat.get("last_id", 0), last_ids[chat["id"]])
         self.save()
 
+    @property
+    def discussion_last_ids(self) -> dict[int, int]:
+        return {int(k): v for k, v in self.data.get("discussion_last_ids", {}).items()}
+
+    def set_discussion_last_ids(self, last_ids: dict[int, int]) -> None:
+        saved = self.data.setdefault("discussion_last_ids", {})
+        for key, value in last_ids.items():
+            saved[str(key)] = max(saved.get(str(key), 0), value)
+        self.save()
+
     # ------------------------------------------------------------ миграция
     @property
     def migrated(self) -> bool:
