@@ -687,7 +687,10 @@ class PublicAccessTests(BotTestCase):
         call = self.event.respond.call_args
         text = html.parse(call.args[0])[0]
         self.assertIn("Пришлите одно из", text)
-        self.assertIn("/web фраза", text)
+        for part in ("ID", "@username", "телефон"):
+            self.assertIn(part, text)
+        self.assertNotIn("Привет", text)
+        self.assertNotIn("/web", text)
         self.assertNotIn("buttons", call.kwargs)
         self.assertNotIn("Подключено аккаунтов", text)
 
