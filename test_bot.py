@@ -207,6 +207,44 @@ class BotTests(BotTestCase):
             self.assertLess(len(text), 4096)
 
 
+class ExportTests(BotTestCase):
+    def big_result(self, count):
+        from datetime import datetime
+        messages = [
+            {"id": n, "date": datetime(2026, 12, 1, 10, 0), "text": f"сообщение {n} <b>",
+             "link": f"https://t.me/talk/{n}"}
+            for n in range(count, 0, -1)
+        ]
+        chat = {"name": "Talk", "count": count, "messages": messages, "source": "discussion"}
+        self.result.update(chats=[chat], public=[chat], total_messages=count)
+        return self.result
+
+    async def test_full_list_is_sent_as_html_file_when_report_is_truncated(self):
+        result = self.big_result(300)
+        self.bot.resolve_user = AsyncMock(return_value=self.user)
+        self.bot.deep_search = AsyncMock(return_value=result)
+        await self.bot.run_search(self.event, "@testuser")
+        files = [c for c in self.event.respond.call_args_list if c.kwargs.get("file")]
+        self.assertEqual(len(files), 1)
+        file = files[0].kwargs["file"]
+        self.assertEqual(file.name, "poisk_testuser.html")
+        content = file.getvalue().decode("utf-8")
+        self.assertEqual(content.count("<li>"), 300)
+        self.assertIn("https://t.me/talk/1", content)
+        self.assertIn("сообщение 1 &lt;b&gt;", content)
+        self.assertTrue(any("+200 ещё" in text for text in self.responses()))
+
+    async def test_short_report_sends_no_file(self):
+        result = self.big_result(40)
+        self.bot.resolve_user = AsyncMock(return_value=self.user)
+        self.bot.deep_search = AsyncMock(return_value=result)
+        await self.bot.run_search(self.event, "@testuser")
+        self.assertFalse([c for c in self.event.respond.call_args_list if c.kwargs.get("file")])
+
+    def test_per_chat_cap_default_is_raised(self):
+        self.assertGreaterEqual(bot.MAX_PER_CHAT, 1000)
+
+
 class WatchdogTests(BotTestCase):
     async def test_disconnected_account_is_reconnected(self):
         self.scanner.is_connected.return_value = False

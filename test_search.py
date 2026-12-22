@@ -26,11 +26,12 @@ RECOMMEND = functions.channels.GetChannelRecommendationsRequest
 FULL_CHANNEL = functions.channels.GetFullChannelRequest
 
 
-def channel(ident=100, username="public_news", *, broadcast=False, left=True):
+def channel(ident=100, username="public_news", *, broadcast=False, left=True, profiles=False):
     return types.Channel(
         id=ident, access_hash=ident * 100, title=f"Channel {ident}",
         photo=types.ChatPhotoEmpty(), date=NOW, username=username,
         broadcast=broadcast, megagroup=not broadcast, left=left,
+        signature_profiles=profiles,
     )
 
 
@@ -309,7 +310,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("search", kwargs)
 
     async def test_external_channel_and_linked_discussion_without_membership_keep_private_group(self):
-        public = channel(101, "outside_news", broadcast=True)
+        public = channel(101, "outside_news", broadcast=True, profiles=True)
         discussion = channel(102, "outside_talk")
         private = group(103)
         self.client.dialogs = [private]
@@ -361,7 +362,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.message_calls, [])
 
     async def test_private_linked_discussion_and_recommendations_are_not_scanned(self):
-        public = channel(130, broadcast=True)
+        public = channel(130, broadcast=True, profiles=True)
         private = channel(131, None)
         self.client.respond(CONTACTS, contacts([public]))
         self.client.respond(RECOMMEND, SimpleNamespace(chats=[private]))
@@ -449,7 +450,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["id"] for m in result["mentions"]], [2])
 
     async def test_duplicate_seeds_and_scan_messages_do_not_duplicate_chats_or_totals(self):
-        public = channel(left=False, broadcast=True)
+        public = channel(left=False, broadcast=True, profiles=True)
         first, second = message(public, 1), message(public, 2)
         self.client.dialogs = [public, public]
         self.client.respond(POSTS, page([first, first], [public]), page())
@@ -519,7 +520,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_groups_and_followed_discussions_go_before_channels(self):
         followed = channel(190, "my_channel", broadcast=True, left=False)
         discussion = channel(191, None)  # закрытое обсуждение, аккаунт в нём не состоит
-        outside = channel(192, "outside_news", broadcast=True)
+        outside = channel(192, "outside_news", broadcast=True, profiles=True)
         own = group(193)
         self.client.dialogs = [followed, own]
         self.client.respond(CONTACTS, contacts([outside]))
@@ -530,7 +531,8 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.runner.run()
         order = [utils.get_peer_id(e) for e, _ in self.client.scan_calls]
         self.assertEqual(set(order[:2]), {utils.get_peer_id(discussion), utils.get_peer_id(own)})
-        self.assertEqual(order[2:], [utils.get_peer_id(followed), utils.get_peer_id(outside)])
+        # Канал без подписей авторов не сканируется: в его постах нет пользователя.
+        self.assertEqual(order[2:], [utils.get_peer_id(outside)])
         self.assertEqual(result["total_messages"], 1)
         self.assertEqual(result["chats"][0]["source"], "discussion")
 
@@ -556,6 +558,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["chats"][0]["messages"][0]["link"],
                          "https://t.me/my_channel/50?comment=7")
         self.assertTrue(any("Вступите" in note and discussion.title in note for note in result["notes"]))
+        self.assertFalse(any("{len(" in note for note in result["notes"]))
 
     async def test_exhausted_nonfree_quota_never_searches_or_pays_but_other_sources_continue(self):
         private = group()
@@ -679,7 +682,7 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["notes"])
 
     async def test_discovery_request_failures_keep_public_seed_and_joined_results(self):
-        private, public = group(), channel(broadcast=True)
+        private, public = group(), channel(broadcast=True, profiles=True)
         self.client.dialogs = [private]
         self.client.respond(POSTS, page([message(public)], [public]), ChannelPrivateError(request=None))
         for kind in (CONTACTS, PROFILE, RECOMMEND, FULL_CHANNEL):
@@ -784,17 +787,58 @@ class SearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["notes"])
 
     async def test_floodwait_during_scan_keeps_partial_messages_and_stops_next_chat(self):
-        first, second = group(180), group(181)
-        self.client.dialogs = [first, second]
-        self.history(first, message(first), FloodWaitError(request=None, capture=129))
-        self.history(second, message(second))
+        groups = [group(ident) for ident in range(180, 190)]
+        self.client.dialogs = groups
+        self.history(groups[0], message(groups[0]), FloodWaitError(request=None, capture=129))
+        for entity in groups[1:]:
+            self.history(entity, message(entity))
         result = await self.runner.run()
         self.assertEqual(result["retry_after"], 129)
-        self.assertEqual(result["total_messages"], 1)
-        self.assertEqual(result["checked"], 0)
+        names = {chat["name"] for chat in result["chats"]}
+        self.assertIn(groups[0].title, names)  # частичный результат первого чата сохранён
         self.assertEqual(result["skipped"], 0)
-        self.assertEqual(len(self.client.scan_calls), 1)
-        self.sleep.assert_not_awaited()
+        # Уже начатые параллельные проверки доходят до конца, новые не начинаются.
+        self.assertLessEqual(len(self.client.scan_calls), search_service.SCAN_WORKERS)
+        self.assertLess(result["checked"], len(groups))
+        self.assertFalse([c for c in self.sleep.await_args_list if c.args[0] > 1])
+
+    async def test_scans_run_in_parallel_and_check_every_group(self):
+        groups = [group(ident) for ident in range(400, 420)]
+        self.client.dialogs = groups
+        for entity in groups:
+            self.history(entity, message(entity))
+        result = await self.runner.run()
+        self.assertEqual(result["checked"], 20)
+        self.assertEqual(result["total_messages"], 20)
+        self.assertEqual(len(self.client.scan_calls), 20)
+
+    async def test_hard_deadline_stops_scanning_and_keeps_note(self):
+        groups = [group(ident) for ident in range(430, 436)]
+        self.client.dialogs = groups
+        for entity in groups:
+            self.history(entity, message(entity))
+        with patch.object(search_service, "SEARCH_SECONDS", -1):
+            result = await self.runner.run()
+        self.assertEqual(self.client.scan_calls, [])
+        self.assertTrue(any("предел 10 минут" in note for note in result["notes"]))
+        self.assertGreaterEqual(result.get("elapsed", self.runner.elapsed), 0)
+
+    async def test_broadcast_without_author_profiles_is_skipped_but_profile_channel_is_not(self):
+        silent = channel(440, "silent_news", broadcast=True)
+        signed = channel(441, "signed_news", broadcast=True, profiles=True)
+        self.client.respond(CONTACTS, contacts([silent, signed]))
+        for entity in (silent, signed):
+            self.history(entity, message(entity))
+        result = await self.runner.run()
+        self.assertEqual([e.id for e, _ in self.client.scan_calls], [signed.id])
+        self.assertEqual(result["total_messages"], 1)
+
+    async def test_external_channel_discussions_are_capped(self):
+        outside = [channel(500 + n, f"outside_{n}", broadcast=True) for n in range(50)]
+        self.client.respond(CONTACTS, contacts(outside))
+        result = await self.runner.run()
+        self.assertEqual(len(self.client.requests_of(FULL_CHANNEL)), search_service.EXTERNAL_DISCUSSIONS)
+        self.assertEqual(result["total_messages"], 0)
 
     async def test_floodwait_resolving_web_source_is_not_retried(self):
         self.indexed.return_value = [("public_news", 1), ("other_news", 1)]
