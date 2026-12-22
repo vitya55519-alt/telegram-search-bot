@@ -17,6 +17,7 @@ from telethon.errors import (
 from telethon.extensions import html
 from telethon.tl.types.auth import SentCodeTypeApp
 
+from monitor import ChatMonitor
 from storage import Storage
 
 
@@ -50,7 +51,11 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.bot.env_account_id = None
         self.bot.watch_words = []
         self.bot.pending_logins = {}
+        self.bot.pending_input = {}
         self.bot.recent_alerts = {}
+        self.bot.monitor = ChatMonitor(
+            self.storage, lambda: self.bot.all_user_clients, self.bot.alert_message, lambda: self.bot.busy,
+        )
         self.user = types.User(id=100, first_name="Test", username="testuser")
         self.scanner = fake_client(me=self.user)
         self.bot.clients[100] = self.scanner
@@ -453,3 +458,99 @@ class StorageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonitorTests(BotTestCase):
+    def setUp(self):
+        super().setUp()
+        self.bot.watch_words = ["продам"]
+        self.chat = types.Channel(
+            id=700, access_hash=1, title="Барахолка", photo=types.ChatPhotoEmpty(),
+            date=bot_now(), username="baraholka", megagroup=True,
+        )
+        self.chat_id = -1000000000700
+
+    def group_event(self, text, chat_id=None, msg_id=5):
+        message = SimpleNamespace(
+            id=msg_id, message=text, date=bot_now(), sender_id=42,
+            get_sender=AsyncMock(return_value=types.User(id=42, username="seller")),
+        )
+        return SimpleNamespace(
+            out=False, is_private=False, chat_id=chat_id or self.chat_id, message=message,
+            get_chat=AsyncMock(return_value=self.chat),
+        )
+
+    def alerts(self):
+        return [call.args[1] for call in self.bot.bot.send_message.await_args_list]
+
+    async def test_word_in_any_group_alerts_while_base_is_empty(self):
+        await self.bot.on_group_message(self.group_event("Продам велосипед"))
+        self.assertEqual(len(self.alerts()), 1)
+        alert = self.alerts()[0]
+        self.assertIn("<b>Продам</b> велосипед", alert)
+        self.assertIn("https://t.me/baraholka/5", alert)
+        self.assertIn("@seller", alert)
+
+    async def test_with_base_only_base_chats_alert(self):
+        self.storage.set_monitor_chats([{"id": self.chat_id, "title": "Барахолка", "username": "baraholka"}])
+        await self.bot.on_group_message(self.group_event("продам диван", chat_id=-1000000000999))
+        self.assertEqual(self.alerts(), [])
+        await self.bot.on_group_message(self.group_event("продам диван"))
+        self.assertEqual(len(self.alerts()), 1)
+
+    async def test_same_message_alerts_once_and_unmatched_text_is_ignored(self):
+        await self.bot.on_group_message(self.group_event("продам"))
+        await self.bot.on_group_message(self.group_event("продам"))
+        await self.bot.on_group_message(self.group_event("куплю", msg_id=6))
+        self.assertEqual(len(self.alerts()), 1)
+
+    async def test_alert_escapes_html(self):
+        await self.bot.on_group_message(self.group_event("продам <script> & всё"))
+        self.assertIn("&lt;script&gt; &amp; всё", self.alerts()[0])
+
+    async def test_menu_button_then_links_add_chats_to_base(self):
+        self.bot.monitor.add = AsyncMock(return_value=(["Барахолка"], [], [("@nope", "не найден")]))
+        callback = SimpleNamespace(
+            sender_id=1, is_private=True, data=b"mon:addchats", answer=AsyncMock(),
+            respond=AsyncMock(),
+        )
+        await self.bot.on_callback(callback)
+        self.assertEqual(self.bot.pending_input[1], "chats")
+        self.event.message = SimpleNamespace(text="https://t.me/baraholka @nope", media=None, document=None)
+        await self.bot.cmd_any(self.event)
+        refs = self.bot.monitor.add.await_args.args[0]
+        self.assertEqual(refs, [("username", "baraholka"), ("username", "nope")])
+        reply = self.responses()[-1]
+        self.assertIn("Добавлено в базу: <b>1</b>", reply)
+        self.assertIn("@nope — не найден", reply)
+        self.assertNotIn(1, self.bot.pending_input)
+
+    async def test_words_mode_adds_words_instead_of_searching(self):
+        self.bot.pending_input[1] = "words"
+        self.bot.run_search = AsyncMock()
+        self.event.message = SimpleNamespace(text="куплю, обмен", media=None, document=None)
+        await self.bot.cmd_any(self.event)
+        self.bot.run_search.assert_not_awaited()
+        self.assertEqual(Storage(self.tmp.name).watch_words, ["куплю", "обмен", "продам"])
+
+    async def test_cancel_leaves_input_mode(self):
+        self.bot.pending_input[1] = "chats"
+        await self.bot.cmd_cancel(self.event)
+        self.assertNotIn(1, self.bot.pending_input)
+        self.assertEqual(self.responses()[-1], "Отменено.")
+
+    async def test_delchat_by_number(self):
+        self.storage.set_monitor_chats([
+            {"id": 1, "title": "A", "username": "a_chat"}, {"id": 2, "title": "B", "username": None},
+        ])
+        self.event.message = SimpleNamespace(text="/delchat 2", media=None)
+        await self.bot.cmd_delchat(self.event)
+        self.assertEqual([c["id"] for c in Storage(self.tmp.name).monitor_chats], [1])
+        self.event.message = SimpleNamespace(text="/delchat @a_chat", media=None)
+        await self.bot.cmd_delchat(self.event)
+        self.assertEqual(Storage(self.tmp.name).monitor_chats, [])
+
+
+def bot_now():
+    from datetime import datetime, timezone
+    return datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc)

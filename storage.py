@@ -1,4 +1,4 @@
-"""Хранение подключённых аккаунтов и слов мониторинга в JSON-файле на томе Railway."""
+"""Хранение аккаунтов, слов и чатов мониторинга в JSON-файле на томе Railway."""
 
 import json
 import logging
@@ -81,6 +81,22 @@ class Storage:
 
     def set_watch_words(self, words: list[str]) -> None:
         self.data["watch_words"] = sorted(set(words))
+        self.save()
+
+    # ---------------------------------------------------- чаты мониторинга
+    @property
+    def monitor_chats(self) -> list[dict]:
+        return [dict(chat) for chat in self.data.get("monitor_chats", [])]
+
+    def set_monitor_chats(self, chats: list[dict]) -> None:
+        self.data["monitor_chats"] = [dict(chat) for chat in chats]
+        self.save()
+
+    def set_monitor_last_ids(self, last_ids: dict[int, int]) -> None:
+        """Обновляет последние прочитанные сообщения, не трогая состав базы."""
+        for chat in self.data.get("monitor_chats", []):
+            if chat.get("id") in last_ids:
+                chat["last_id"] = max(chat.get("last_id", 0), last_ids[chat["id"]])
         self.save()
 
     # ------------------------------------------------------------ миграция
