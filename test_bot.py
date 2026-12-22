@@ -1,26 +1,60 @@
 import os
+import stat
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 with patch.dict(os.environ, {"API_ID": "1", "API_HASH": "test", "BOT_TOKEN": "test", "ADMIN_ID": "1"}), patch("dotenv.load_dotenv"):
     import bot
 
 from telethon import types
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    FloodWaitError, PasswordHashInvalidError, PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+)
 from telethon.extensions import html
-from telethon.sessions import StringSession
-from telethon.crypto import AuthKey
+from telethon.tl.types.auth import SentCodeTypeApp
+
+from storage import Storage
 
 
-class BotTests(unittest.IsolatedAsyncioTestCase):
+def fake_client(connected=True, authorized=True, me=None):
+    client = MagicMock()
+    client.is_connected = MagicMock(return_value=connected)
+    client.connect = AsyncMock()
+    client.disconnect = AsyncMock()
+    client.log_out = AsyncMock()
+    client.is_user_authorized = AsyncMock(return_value=authorized)
+    client.get_me = AsyncMock(return_value=me)
+    client.send_code_request = AsyncMock()
+    client.sign_in = AsyncMock()
+    client.session = SimpleNamespace(save=lambda: "session-string")
+    return client
+
+
+class BotTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.storage = Storage(self.tmp.name)
         self.bot = bot.DeepSearchBot.__new__(bot.DeepSearchBot)
+        self.bot.storage = self.storage
+        self.bot.bot = SimpleNamespace(send_message=AsyncMock())
         self.bot.busy = False
         self.bot.owner_ids = {1}
         self.bot.next_search_at = 0
+        self.bot.clients = {}
+        self.bot.names = {}
+        self.bot.env_account_id = None
+        self.bot.watch_words = []
+        self.bot.pending_logins = {}
+        self.bot.recent_alerts = {}
         self.user = types.User(id=100, first_name="Test", username="testuser")
+        self.scanner = fake_client(me=self.user)
+        self.bot.clients[100] = self.scanner
+        self.bot.names[100] = "@testuser"
         self.result = {
             "user": self.user, "chats": [], "public": [], "private": [],
             "total_messages": 0, "discovered": [], "external_found": 2,
@@ -30,38 +64,33 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.status = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
         self.event = SimpleNamespace(
             sender_id=1, is_private=True, respond=AsyncMock(return_value=self.status),
-            message=SimpleNamespace(text="@testuser"),
+            message=SimpleNamespace(text="@testuser", media=None),
+            delete=AsyncMock(), edit=AsyncMock(), answer=AsyncMock(),
         )
 
-    def test_missing_session_never_opens_file_or_client(self):
+    def responses(self):
+        return [call.args[0] for call in self.event.respond.call_args_list]
+
+
+class BotTests(BotTestCase):
+    def test_session_string_is_optional(self):
         with patch("bot.USER_SESSION_STRING", ""), patch("bot.TelegramClient") as client:
-            with self.assertRaisesRegex(ValueError, "USER_SESSION_STRING"):
-                bot.DeepSearchBot()
-        client.assert_not_called()
+            instance = bot.DeepSearchBot(storage=self.storage)
+        self.assertEqual(instance.clients, {})
+        self.assertEqual(client.call_count, 1)
 
-    def test_clients_use_only_memory_sessions(self):
-        session = StringSession()
-        session.set_dc(2, "149.154.167.51", 443)
-        session.auth_key = AuthKey(bytes(range(256)))
-        with patch("bot.USER_SESSION_STRING", session.save()), patch("bot.TelegramClient") as client:
-            bot.DeepSearchBot()
-        self.assertEqual(client.call_count, 2)
-        for call in client.call_args_list:
-            self.assertIsInstance(call.args[0], StringSession)
-        self.assertEqual(client.call_args_list[0].kwargs["flood_sleep_threshold"], 0)
-        self.assertIsNone(client.call_args_list[1].args[0].auth_key)
+    async def test_start_without_accounts_offers_connect_button(self):
+        self.bot.clients = {}
+        await self.bot.cmd_start(self.event)
+        call = self.event.respond.call_args
+        self.assertIn("подключите свой Telegram-аккаунт", call.args[0])
+        self.assertIn(bot.ADD_BUTTON, call.kwargs["buttons"][0])
 
-    async def test_revoked_session_does_not_start_bot(self):
-        self.bot.user = SimpleNamespace(connect=AsyncMock(), is_user_authorized=AsyncMock(return_value=False))
-        self.bot.bot = SimpleNamespace(start=AsyncMock())
-        with self.assertRaisesRegex(RuntimeError, "USER_SESSION_STRING"):
-            await self.bot.start()
-        self.bot.bot.start.assert_not_awaited()
-
-    async def test_start_text_unchanged(self):
+    async def test_start_text_with_accounts(self):
         await self.bot.cmd_start(self.event)
         text = html.parse(self.event.respond.call_args.args[0])[0]
-        self.assertEqual(text, "Отправьте одно из значений:\n• @nickname — по нику\n• 123456789 — по id\n• +7 999 123-45-67 — по телефону")
+        self.assertIn("Пришлите @ник, ID или телефон", text)
+        self.assertIn("Подключено аккаунтов: 1, на связи: 1", text)
 
     async def test_group_cannot_receive_private_search_results(self):
         self.event.is_private = False
@@ -76,6 +105,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.cmd_any(self.event)
         self.bot.run_search.assert_not_awaited()
         self.assertIn("Доступ к поиску не выдан", self.event.respond.call_args.args[0])
+
+    async def test_search_without_accounts_offers_connect_button(self):
+        self.bot.clients = {}
+        self.bot.resolve_user = AsyncMock()
+        await self.bot.run_search(self.event, "@testuser")
+        self.bot.resolve_user.assert_not_awaited()
+        self.assertIn("подключите Telegram-аккаунт", self.responses()[-1])
+
+    async def test_search_while_accounts_offline_triggers_reconnect(self):
+        self.scanner.is_connected.return_value = False
+        self.bot.check_clients = AsyncMock()
+        self.bot.resolve_user = AsyncMock()
+        await self.bot.run_search(self.event, "@testuser")
+        await bot.asyncio.sleep(0)
+        self.bot.resolve_user.assert_not_awaited()
+        self.bot.check_clients.assert_awaited()
+        self.assertIn("переподключаю", self.responses()[-1])
 
     async def test_cooldown_prevents_calls(self):
         self.bot.next_search_at = time.monotonic() + 100
@@ -96,6 +142,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bot.busy)
         self.assertGreater(self.bot.next_search_at, time.monotonic() + 70)
 
+    async def test_connection_error_tells_user_to_retry_and_reconnects(self):
+        self.bot.check_clients = AsyncMock()
+        self.bot.resolve_user = AsyncMock(side_effect=ConnectionError("Cannot send requests while disconnected"))
+        await self.bot.run_search(self.event, "@testuser")
+        await bot.asyncio.sleep(0)
+        self.assertFalse(self.bot.busy)
+        self.assertIn("переподключаю", self.status.edit.call_args.args[0])
+        self.bot.check_clients.assert_awaited()
+
     async def test_handler_delivers_partial_report_and_mentions(self):
         self.result["notes"] = ["Поиск публикаций недоступен."]
         self.result["mentions"] = [{"chat": "<channel>", "text": "someone said @testuser & <b>hi</b>", "link": None}]
@@ -104,7 +159,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.asyncio.sleep", new=AsyncMock()):
             await self.bot.run_search(self.event, "@testuser")
         self.assertFalse(self.bot.busy)
-        texts = [call.args[0] for call in self.event.respond.call_args_list]
+        texts = self.responses()
         self.assertIn("с ограничениями", texts[-1])
         report = "\n".join(texts)
         self.assertIn("Упоминания — не сообщения этого автора", report)
@@ -123,6 +178,239 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot.resolve_user = AsyncMock()
         await self.bot.run_search(self.event, "a" * 201)
         self.bot.resolve_user.assert_not_awaited()
+
+    async def test_one_dead_account_does_not_break_search(self):
+        dead = fake_client()
+        self.bot.clients[200] = dead
+        runner_ok = SimpleNamespace(run=AsyncMock(return_value={"notes": [], "chats": []}))
+        runner_dead = SimpleNamespace(run=AsyncMock(side_effect=ConnectionError()))
+        self.bot.check_clients = AsyncMock()
+        runners = {id(self.scanner): runner_ok, id(dead): runner_dead}
+        results = await self.bot.run_on_clients(lambda client: runners[id(client)], AsyncMock())
+        self.assertEqual(len(results), 1)
+        self.assertIn("Аккаунтов не на связи: 1", results[0]["notes"][0])
+
+    async def test_all_dead_accounts_raise_connection_error(self):
+        self.bot.check_clients = AsyncMock()
+        runner = SimpleNamespace(run=AsyncMock(side_effect=ConnectionError()))
+        with self.assertRaises(ConnectionError):
+            await self.bot.run_on_clients(lambda client: runner, AsyncMock())
+
+    async def test_words_survive_restart_and_long_lists_are_split(self):
+        self.event.message = SimpleNamespace(text="/addwords " + " ".join(f"слово{i}" for i in range(600)), document=None)
+        await self.bot.cmd_addwords(self.event)
+        self.assertEqual(len(Storage(self.tmp.name).watch_words), 600)
+        self.event.respond.reset_mock()
+        await self.bot.cmd_words(self.event)
+        self.assertGreater(self.event.respond.await_count, 1)
+        for text in self.responses():
+            self.assertLess(len(text), 4096)
+
+
+class WatchdogTests(BotTestCase):
+    async def test_disconnected_account_is_reconnected(self):
+        self.scanner.is_connected.return_value = False
+        await self.bot.check_clients()
+        self.scanner.connect.assert_awaited()
+        self.assertIn(100, self.bot.clients)
+
+    async def test_revoked_account_is_forgotten_and_admin_notified(self):
+        self.storage.upsert_account({"id": 100, "session": "x", "name": "@testuser"})
+        self.scanner.is_connected.return_value = False
+        self.scanner.is_user_authorized.return_value = False
+        await self.bot.check_clients()
+        self.assertNotIn(100, self.bot.clients)
+        self.assertEqual(Storage(self.tmp.name).accounts, [])
+        self.assertIn("завершена", self.bot.bot.send_message.call_args.args[1])
+
+    async def test_network_error_keeps_account(self):
+        self.scanner.is_connected.return_value = False
+        self.scanner.connect.side_effect = OSError("network down")
+        await self.bot.check_clients()
+        self.assertIn(100, self.bot.clients)
+
+    async def test_stale_login_is_dropped(self):
+        login = fake_client()
+        self.bot.pending_logins[1] = {"step": "code", "client": login, "started": time.monotonic() - 3600}
+        await self.bot.check_clients()
+        self.assertEqual(self.bot.pending_logins, {})
+        login.disconnect.assert_awaited()
+
+    async def test_bot_disconnect_exits_with_error(self):
+        self.bot.bot = SimpleNamespace(
+            start=AsyncMock(), get_me=AsyncMock(return_value=SimpleNamespace(username="b", id=5)),
+            add_event_handler=MagicMock(), run_until_disconnected=AsyncMock(),
+            send_message=AsyncMock(),
+        )
+        self.bot.connect_accounts = AsyncMock(return_value=[])
+        self.bot.watchdog = AsyncMock()
+        with self.assertRaises(RuntimeError):
+            await self.bot.start()
+
+
+class StartupTests(BotTestCase):
+    async def test_revoked_stored_account_is_removed(self):
+        self.bot.clients = {}
+        self.storage.upsert_account({"id": 300, "session": "old", "name": "@old"})
+        revoked_client = fake_client(authorized=False)
+        with patch("bot.create_client", return_value=revoked_client), patch("bot.USER_SESSION_STRING", ""):
+            revoked = await self.bot.connect_accounts()
+        self.assertEqual(revoked, ["@old"])
+        self.assertEqual(self.storage.accounts, [])
+
+    async def test_stored_account_connects(self):
+        self.bot.clients = {}
+        self.storage.upsert_account({"id": 300, "session": "s", "name": "@acc"})
+        me = types.User(id=300, username="acc")
+        with patch("bot.create_client", return_value=fake_client(me=me)), patch("bot.USER_SESSION_STRING", ""):
+            await self.bot.connect_accounts()
+        self.assertIn(300, self.bot.clients)
+        self.assertIn(300, self.bot.owner_ids)
+
+    async def test_offline_stored_account_is_kept_for_watchdog(self):
+        self.bot.clients = {}
+        self.storage.upsert_account({"id": 300, "session": "s", "name": "@acc"})
+        offline = fake_client(connected=False)
+        offline.connect.side_effect = OSError("down")
+        with patch("bot.create_client", return_value=offline), patch("bot.USER_SESSION_STRING", ""):
+            await self.bot.connect_accounts()
+        self.assertIs(self.bot.clients[300], offline)
+        self.assertEqual(len(self.storage.accounts), 1)
+
+
+class LoginTests(BotTestCase):
+    def test_normalize_phone(self):
+        self.assertEqual(bot.normalize_phone("+7 999 123-45-67"), "+79991234567")
+        self.assertEqual(bot.normalize_phone("89991234567"), "+79991234567")
+        self.assertEqual(bot.normalize_phone("79991234567"), "+79991234567")
+        self.assertIsNone(bot.normalize_phone("привет"))
+
+    async def test_addaccount_shows_share_phone_button(self):
+        await self.bot.cmd_addaccount(self.event)
+        self.assertEqual(self.bot.pending_logins[1]["step"], "phone")
+        buttons = self.event.respond.call_args.kwargs["buttons"]
+        self.assertIsInstance(buttons[0][0].button, types.KeyboardButtonRequestPhone)
+
+    async def test_shared_contact_requests_code_and_shows_keypad(self):
+        self.bot.pending_logins[1] = {"step": "phone", "started": time.monotonic()}
+        login = fake_client(connected=False)
+        login.send_code_request.return_value = SimpleNamespace(
+            type=SentCodeTypeApp(length=5), phone_code_hash="hash",
+        )
+        self.event.message = SimpleNamespace(
+            text="", media=types.MessageMediaContact("79990000000", "A", "", "", 1),
+        )
+        with patch("bot.create_client", return_value=login):
+            await self.bot.cmd_any(self.event)
+        login.send_code_request.assert_awaited_with("+79990000000")
+        pending = self.bot.pending_logins[1]
+        self.assertEqual(pending["step"], "code")
+        self.assertEqual(pending["length"], 5)
+        self.assertIn("кнопками ниже", self.responses()[-1])
+
+    async def test_typed_code_is_refused(self):
+        self.bot.pending_logins[1] = {"step": "code", "client": fake_client()}
+        self.event.message = SimpleNamespace(text="12345", media=None)
+        self.bot.run_search = AsyncMock()
+        await self.bot.cmd_any(self.event)
+        self.bot.run_search.assert_not_awaited()
+        self.assertIn("кнопками", self.responses()[-1])
+
+    async def test_keypad_masks_digits_and_autosubmits(self):
+        login = fake_client(me=types.User(id=500, username="main"))
+        self.bot.pending_logins[1] = {
+            "step": "code", "client": login, "phone": "+79990000000",
+            "phone_code_hash": "hash", "digits": "", "length": 3, "started": time.monotonic(),
+        }
+        for digit in "12":
+            await self.bot.on_keypad(self.event, digit)
+        edited = self.event.edit.call_args.args[0]
+        self.assertNotIn("12", edited)
+        self.assertIn("● ●", edited)
+        login.sign_in.assert_not_awaited()
+        await self.bot.on_keypad(self.event, "3")
+        login.sign_in.assert_awaited_with("+79990000000", "123", phone_code_hash="hash")
+        self.assertIn(500, self.bot.clients)
+        self.assertEqual(Storage(self.tmp.name).accounts[0]["id"], 500)
+        self.assertNotIn(1, self.bot.pending_logins)
+
+    async def test_wrong_code_resets_keypad(self):
+        login = fake_client()
+        login.sign_in.side_effect = PhoneCodeInvalidError(request=None)
+        pending = {"step": "code", "client": login, "phone": "+7", "phone_code_hash": "h", "digits": "9", "length": 0}
+        self.bot.pending_logins[1] = pending
+        await self.bot.on_keypad(self.event, "ok")
+        self.assertEqual(pending["digits"], "")
+        self.assertIn("Код неверный", self.event.edit.call_args.args[0])
+
+    async def test_password_message_is_deleted_before_use(self):
+        login = fake_client()
+        login.sign_in.side_effect = SessionPasswordNeededError(request=None)
+        pending = {"step": "code", "client": login, "phone": "+7", "phone_code_hash": "h", "digits": "1", "length": 0}
+        self.bot.pending_logins[1] = pending
+        await self.bot.on_keypad(self.event, "ok")
+        self.assertEqual(pending["step"], "password")
+
+        login.sign_in.side_effect = PasswordHashInvalidError(request=None)
+        self.event.message = SimpleNamespace(text="secret", media=None)
+        await self.bot.cmd_any(self.event)
+        self.event.delete.assert_awaited()
+        self.assertIn("Пароль неверный", self.responses()[-1])
+
+        login.sign_in.side_effect = None
+        login.get_me.return_value = types.User(id=600, username="two")
+        await self.bot.cmd_any(self.event)
+        login.sign_in.assert_awaited_with(password="secret")
+        self.assertIn(600, self.bot.clients)
+
+    async def test_relogin_replaces_old_client(self):
+        login = fake_client(me=self.user)
+        self.bot.pending_logins[1] = {"step": "code", "client": login}
+        await self.bot._finish_add_account(self.event, login)
+        self.assertIs(self.bot.clients[100], login)
+        self.scanner.disconnect.assert_awaited()
+
+    async def test_cancel_drops_login(self):
+        login = fake_client()
+        self.bot.pending_logins[1] = {"step": "phone", "client": login}
+        self.event.message = SimpleNamespace(text="Отмена", media=None)
+        await self.bot.cmd_any(self.event)
+        self.assertEqual(self.bot.pending_logins, {})
+        login.disconnect.assert_awaited()
+
+    async def test_delaccount_logs_out_and_forgets(self):
+        self.storage.upsert_account({"id": 100, "session": "x"})
+        self.event.message = SimpleNamespace(text="/delaccount 1")
+        await self.bot.cmd_delaccount(self.event)
+        self.scanner.log_out.assert_awaited()
+        self.assertEqual(self.bot.clients, {})
+        self.assertEqual(self.storage.accounts, [])
+
+    async def test_env_account_cannot_be_deleted_from_bot(self):
+        self.bot.env_account_id = 100
+        self.event.message = SimpleNamespace(text="/delaccount 1")
+        await self.bot.cmd_delaccount(self.event)
+        self.scanner.log_out.assert_not_awaited()
+        self.assertIn("USER_SESSION_STRING", self.responses()[-1])
+
+
+class StorageTests(unittest.TestCase):
+    def test_roundtrip_and_private_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = Storage(directory)
+            storage.upsert_account({"id": 1, "session": "s"})
+            storage.set_watch_words(["b", "a", "a"])
+            again = Storage(directory)
+            self.assertEqual(again.accounts, [{"id": 1, "session": "s"}])
+            self.assertEqual(again.watch_words, ["a", "b"])
+            mode = stat.S_IMODE(os.stat(os.path.join(directory, "state.json")).st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_corrupt_file_starts_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "state.json"), "w") as file:
+                file.write("{broken")
+            self.assertEqual(Storage(directory).accounts, [])
 
 
 if __name__ == "__main__":
