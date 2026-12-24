@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from html import escape as html_escape
 from io import BytesIO
 from typing import Optional
@@ -80,7 +81,19 @@ MENU_BUTTONS = [
 MONITOR_BUTTONS = [
     [Button.inline("➕ Чаты в базу", b"mon:addchats"), Button.inline("➕ Слова", b"mon:addwords")],
     [Button.inline("📋 База чатов", b"mon:chats"), Button.inline("📋 Слова", b"mon:words")],
+    [Button.inline("🗑 Удалить чаты", b"c:open"), Button.inline("🗑 Удалить слова", b"w:open")],
 ]
+DELETE_PAGE = 8
+
+
+def short_label(text: str, limit: int = 40) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def word_tag(word: str) -> str:
+    """Короткий отпечаток слова: кнопка не удалит другое слово, если список успел измениться."""
+    return format(zlib.crc32(word.encode()) & 0xFFFFFF, "x")
 
 HELP_TEXT = (
     "Отправьте одно из значений:\n"
@@ -93,11 +106,11 @@ HELP_TEXT = (
     "• <code>/words</code> — показать список слов\n"
     "  Правило со смыслом: <code>ручк* + паркер* перо* - двер*</code> (* — любые окончания)\n"
     "  С ИИ-проверкой: <code>ручк* ? ручка для письма, не дверная</code>\n"
-    "• <code>/delword слово</code> — удалить слово\n"
+    "• <code>/delword слово</code> — удалить слово (или кнопка «🗑 Удалить слова»)\n"
     "• <code>/clearwords</code> — очистить список\n"
     "• <code>/addchats ссылки</code> — добавить чаты в базу мониторинга (или .txt файл)\n"
     "• <code>/chats</code> — база чатов\n"
-    "• <code>/delchat номер</code> — убрать чат из базы\n"
+    "• <code>/delchat номер</code> — убрать чат из базы (или кнопка «🗑 Удалить чаты»)\n"
     "• <code>/clearchats</code> — очистить базу чатов\n"
     "• <code>/bulk</code> — загрузить .txt со списком @username / телефон / ID (до 500)\n"
     "• <code>/addaccount</code> — подключить Telegram-аккаунт для поиска по его группам\n"
@@ -1099,8 +1112,10 @@ class DeepSearchBot:
             return
         header = f"📋 <b>Слова для мониторинга ({len(self.watch_words)}):</b>\n"
         blocks = [f"• <code>{html_escape(word)}</code>\n" for word in self.watch_words]
-        for part in self.split(header, blocks):
-            await event.respond(part, parse_mode="html")
+        parts = self.split(header, blocks)
+        for number, part in enumerate(parts, 1):
+            buttons = [[Button.inline("🗑 Удалить слова", b"w:open")]] if number == len(parts) else None
+            await event.respond(part, parse_mode="html", buttons=buttons)
 
     async def cmd_delword(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
@@ -1244,9 +1259,10 @@ class DeepSearchBot:
             if chat.get("username"):
                 name += f" — @{html_escape(chat['username'])}"
             blocks.append(f"{number}. {name}\n")
-        blocks.append("\nУбрать чат: <code>/delchat номер</code>")
-        for part in self.split(header, blocks):
-            await event.respond(part, parse_mode="html", link_preview=False)
+        parts = self.split(header, blocks)
+        for number, part in enumerate(parts, 1):
+            buttons = [[Button.inline("🗑 Удалить чаты", b"c:open")]] if number == len(parts) else None
+            await event.respond(part, parse_mode="html", link_preview=False, buttons=buttons)
 
     async def cmd_chats(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
@@ -1286,6 +1302,120 @@ class DeepSearchBot:
             return
         count = self.monitor.clear()
         await event.respond(f"База чатов очищена ({count}). Бот снова следит за всеми группами аккаунтов.")
+
+    # ------------------------------------------------- удаление кнопками
+    def chat_label(self, chat: dict) -> str:
+        name = chat.get("title") or str(chat["id"])
+        return f"{name} — @{chat['username']}" if chat.get("username") else name
+
+    def delete_items(self, kind: str) -> list[tuple[str, str]]:
+        """[(подпись, отпечаток)] для слов или чатов базы."""
+        if kind == "w":
+            return [(word, word_tag(word)) for word in self.watch_words]
+        return [(self.chat_label(chat), str(chat["id"])) for chat in self.monitor.chats]
+
+    def delete_page(self, kind: str, page: int, note: str = "") -> tuple[str, list]:
+        items = self.delete_items(kind)
+        what = "слов" if kind == "w" else "чатов"
+        if not items:
+            add = Button.inline("➕ Слова", b"mon:addwords") if kind == "w" else Button.inline(
+                "➕ Чаты в базу", b"mon:addchats")
+            empty = "Список слов пуст." if kind == "w" else (
+                "База чатов пуста — бот следит за всеми группами аккаунтов.")
+            return "\n\n".join(filter(None, [note, empty])), [[add]]
+        pages = (len(items) + DELETE_PAGE - 1) // DELETE_PAGE
+        page = max(0, min(page, pages - 1))
+        start = page * DELETE_PAGE
+        buttons = [
+            [Button.inline(f"❌ {short_label(label)}", f"{kind}:del:{index}:{tag}".encode())]
+            for index, (label, tag) in enumerate(items[start:start + DELETE_PAGE], start)
+        ]
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(Button.inline("◀", f"{kind}:page:{page - 1}".encode()))
+            nav.append(Button.inline(f"{page + 1} / {pages}", b"noop"))
+            if page < pages - 1:
+                nav.append(Button.inline("▶", f"{kind}:page:{page + 1}".encode()))
+            buttons.append(nav)
+        buttons.append([
+            Button.inline(f"🧹 Удалить все ({len(items)})", f"{kind}:all".encode()),
+            Button.inline("✔ Готово", f"{kind}:close".encode()),
+        ])
+        title = "Удаление слов" if kind == "w" else "Удаление чатов из базы"
+        text = (
+            f"🗑 <b>{title}</b> — всего {what}: {len(items)}\n"
+            "Нажмите на строку — она удалится сразу."
+        )
+        return "\n\n".join(filter(None, [note, text])), buttons
+
+    @staticmethod
+    async def edit_quietly(event, text: str, buttons) -> None:
+        try:
+            await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
+        except RPCError:  # сообщение не изменилось или устарело
+            pass
+
+    async def on_delete_button(self, event, data: str) -> None:
+        kind, _, rest = data.partition(":")
+        action, _, arg = rest.partition(":")
+        if action == "open":
+            await event.answer()
+            text, buttons = self.delete_page(kind, 0)
+            await event.respond(text, parse_mode="html", buttons=buttons, link_preview=False)
+            return
+        if action == "page":
+            await event.answer()
+            await self.edit_quietly(event, *self.delete_page(kind, int(arg or 0)))
+            return
+        if action == "close":
+            await event.answer()
+            count = len(self.delete_items(kind))
+            text = f"✔ Слов в списке: {count}" if kind == "w" else f"✔ Чатов в базе: {count}"
+            await self.edit_quietly(event, text, None)
+            return
+        if action == "all":
+            count = len(self.delete_items(kind))
+            await event.answer()
+            what = f"все слова ({count})" if kind == "w" else f"все чаты из базы ({count})"
+            await self.edit_quietly(
+                event, f"Удалить {what}?",
+                [[Button.inline("Да, удалить все", f"{kind}:wipe".encode()),
+                  Button.inline("Назад", f"{kind}:page:0".encode())]],
+            )
+            return
+        if action == "wipe":
+            if kind == "w":
+                count = len(self.watch_words)
+                self.watch_words = []
+                await self.save_watch_words()
+                note = f"Удалены все слова ({count})."
+            else:
+                note = f"База чатов очищена ({self.monitor.clear()})."
+            await event.answer("Готово")
+            await self.edit_quietly(event, *self.delete_page(kind, 0, note))
+            return
+        if action == "del":
+            index_text, _, tag = arg.partition(":")
+            items = self.delete_items(kind)
+            index = int(index_text) if index_text.isdigit() else -1
+            if not (0 <= index < len(items) and items[index][1] == tag):
+                index = next((i for i, (_, t) in enumerate(items) if t == tag), -1)
+            if index < 0:
+                await event.answer("Уже удалено.")
+                await self.edit_quietly(event, *self.delete_page(kind, 0))
+                return
+            label = items[index][0]
+            if kind == "w":
+                del self.watch_words[index]
+                await self.save_watch_words()
+            else:
+                self.monitor.remove(index)
+            await event.answer(f"Удалено: {short_label(label, 60)}")
+            note = f"Удалено: <code>{html_escape(label)}</code>"
+            await self.edit_quietly(event, *self.delete_page(kind, index // DELETE_PAGE, note))
+            return
+        await event.answer()
 
     async def cmd_bulk(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
@@ -1631,6 +1761,8 @@ class DeepSearchBot:
         elif data == "mon:words":
             await event.answer()
             await self.show_words(event)
+        elif data.startswith(("w:", "c:")):
+            await self.on_delete_button(event, data)
         elif data.startswith("acc:del:"):
             await self.delete_account_from_button(event, int(data.split(":")[2]))
         elif data == "login:cancel":
