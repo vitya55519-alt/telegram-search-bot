@@ -17,10 +17,10 @@ from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events, functions, utils
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyNotFound, AuthKeyUnregisteredError,
-    FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
+    FloodWaitError, InputUserDeactivatedError, PasswordHashInvalidError, PhoneCodeExpiredError,
     PhoneCodeInvalidError, PhoneNumberBannedError, PhoneNumberInvalidError,
     RPCError, SessionPasswordNeededError, SessionRevokedError,
-    UserDeactivatedBanError, UserDeactivatedError,
+    UserDeactivatedBanError, UserDeactivatedError, UserIsBlockedError,
 )
 from telethon.sessions import StringSession
 from telethon.tl import types as tl_types
@@ -82,6 +82,7 @@ MONITOR_BUTTONS = [
     [Button.inline("➕ Чаты в базу", b"mon:addchats"), Button.inline("➕ Слова", b"mon:addwords")],
     [Button.inline("📋 База чатов", b"mon:chats"), Button.inline("📋 Слова", b"mon:words")],
     [Button.inline("🗑 Удалить чаты", b"c:open"), Button.inline("🗑 Удалить слова", b"w:open")],
+    [Button.inline("👥 Подписчики", b"s:open")],
 ]
 DELETE_PAGE = 8
 
@@ -112,6 +113,8 @@ HELP_TEXT = (
     "• <code>/chats</code> — база чатов\n"
     "• <code>/delchat номер</code> — убрать чат из базы (или кнопка «🗑 Удалить чаты»)\n"
     "• <code>/clearchats</code> — очистить базу чатов\n"
+    "• <code>/subs</code> — подписчики: кому ещё приходят уведомления по словам\n"
+    "• <code>/sub ID</code> — подписать человека (он должен нажать /start у бота)\n"
     "• <code>/bulk</code> — загрузить .txt со списком @username / телефон / ID (до 500)\n"
     "• <code>/addaccount</code> — подключить Telegram-аккаунт для поиска по его группам\n"
     "• <code>/accounts</code> — подключённые аккаунты\n"
@@ -201,6 +204,7 @@ class DeepSearchBot:
         self.pending_input = {}
         self.search_cooldowns = {}
         self.recent_alerts = {}
+        self.newcomers = {}
         self.sense = SenseFilter()
         self.watchdog_task = None
         self.monitor = ChatMonitor(
@@ -400,6 +404,8 @@ class DeepSearchBot:
         self.bot.add_event_handler(self.cmd_delchat, events.NewMessage(pattern=r"^/delchat(?:\s|$)"))
         self.bot.add_event_handler(self.cmd_clearchats, events.NewMessage(pattern=r"^/clearchats$"))
         self.bot.add_event_handler(self.cmd_bulk, events.NewMessage(pattern=r"^/bulk(?:\s|$)"))
+        self.bot.add_event_handler(self.cmd_subs, events.NewMessage(pattern=r"^/subs$"))
+        self.bot.add_event_handler(self.cmd_sub, events.NewMessage(pattern=r"^/sub(?:\s|$)"))
         self.bot.add_event_handler(self.cmd_addaccount, events.NewMessage(pattern=r"^/addaccount$"))
         self.bot.add_event_handler(self.cmd_accounts, events.NewMessage(pattern=r"^/accounts$"))
         self.bot.add_event_handler(self.cmd_delaccount, events.NewMessage(pattern=r"^/delaccount(?:\s|$)"))
@@ -456,15 +462,16 @@ class DeepSearchBot:
     async def deny(self, event) -> None:
         if not event.is_private:
             return
-        if PUBLIC_SEARCH:
-            await event.respond(self.public_text(), parse_mode="html")
-        else:
-            await event.respond(NO_ACCESS.format(event.sender_id), parse_mode="html")
+        text = self.public_text() if PUBLIC_SEARCH else NO_ACCESS.format(event.sender_id)
+        if event.sender_id in self.storage.subscribers:
+            text += "\n\n🔔 Уведомления по словам включены — они приходят сюда."
+        await event.respond(text, parse_mode="html")
 
     async def cmd_start(self, event: events.NewMessage.Event) -> None:
         logger.info("Входящее /start от ID %s", event.sender_id)
         if not self.is_admin(event):
             await self.deny(event)
+            await self.announce_newcomer(event)
             return
         await event.respond(self.start_text(), parse_mode="html", buttons=MENU_BUTTONS)
 
@@ -519,6 +526,8 @@ class DeepSearchBot:
             self.pending_input.pop(event.sender_id, None)
             if waiting == "chats":
                 await self.add_chats(event, text)
+            elif waiting == "sub":
+                await self.subscribe_from_text(event, text)
             else:
                 await self.add_words(event, text)
             return
@@ -1173,7 +1182,13 @@ class DeepSearchBot:
 
     async def ask_input(self, event, kind: str) -> None:
         self.pending_input[event.sender_id] = kind
-        if kind == "chats":
+        if kind == "sub":
+            text = (
+                "Пришлите ID человека, например <code>8781358387</code>.\n"
+                "Он должен хотя бы раз нажать /start у бота — иначе бот не сможет ему писать.\n\n"
+                "Отмена — /cancel"
+            )
+        elif kind == "chats":
             text = (
                 "Пришлите ссылки на чаты — одну или списком, можно .txt файлом:\n"
                 "<code>https://t.me/chatname</code>, <code>@chatname</code>, "
@@ -1312,16 +1327,22 @@ class DeepSearchBot:
         """[(подпись, отпечаток)] для слов или чатов базы."""
         if kind == "w":
             return [(word, word_tag(word)) for word in self.watch_words]
+        if kind == "s":
+            return [(f"{name} · {user_id}", str(user_id)) for user_id, name in self.storage.subscribers.items()]
         return [(self.chat_label(chat), str(chat["id"])) for chat in self.monitor.chats]
 
     def delete_page(self, kind: str, page: int, note: str = "") -> tuple[str, list]:
         items = self.delete_items(kind)
-        what = "слов" if kind == "w" else "чатов"
+        what = {"w": "слов", "s": "подписчиков"}.get(kind, "чатов")
+        add = {
+            "w": Button.inline("➕ Слова", b"mon:addwords"),
+            "s": Button.inline("➕ Подписать по ID", b"mon:addsub"),
+        }.get(kind) or Button.inline("➕ Чаты в базу", b"mon:addchats")
         if not items:
-            add = Button.inline("➕ Слова", b"mon:addwords") if kind == "w" else Button.inline(
-                "➕ Чаты в базу", b"mon:addchats")
-            empty = "Список слов пуст." if kind == "w" else (
-                "База чатов пуста — бот следит за всеми группами аккаунтов.")
+            empty = {
+                "w": "Список слов пуст.",
+                "s": "Подписчиков нет. Когда кто-то нажмёт /start, вам придёт кнопка «✅ Подписать на слова».",
+            }.get(kind, "База чатов пуста — бот следит за всеми группами аккаунтов.")
             return "\n\n".join(filter(None, [note, empty])), [[add]]
         pages = (len(items) + DELETE_PAGE - 1) // DELETE_PAGE
         page = max(0, min(page, pages - 1))
@@ -1338,15 +1359,24 @@ class DeepSearchBot:
             if page < pages - 1:
                 nav.append(Button.inline("▶", f"{kind}:page:{page + 1}".encode()))
             buttons.append(nav)
+        if kind == "s":
+            buttons.append([add])
         buttons.append([
             Button.inline(f"🧹 Удалить все ({len(items)})", f"{kind}:all".encode()),
             Button.inline("✔ Готово", f"{kind}:close".encode()),
         ])
-        title = "Удаление слов" if kind == "w" else "Удаление чатов из базы"
-        text = (
-            f"🗑 <b>{title}</b> — всего {what}: {len(items)}\n"
-            "Нажмите на строку — она удалится сразу."
-        )
+        if kind == "s":
+            text = (
+                f"👥 <b>Подписчики</b> — всего: {len(items)}\n"
+                "Им приходят те же уведомления по словам, что и вам. "
+                "Нажмите на строку — подписка отключится."
+            )
+        else:
+            title = "Удаление слов" if kind == "w" else "Удаление чатов из базы"
+            text = (
+                f"🗑 <b>{title}</b> — всего {what}: {len(items)}\n"
+                "Нажмите на строку — она удалится сразу."
+            )
         return "\n\n".join(filter(None, [note, text])), buttons
 
     @staticmethod
@@ -1371,13 +1401,15 @@ class DeepSearchBot:
         if action == "close":
             await event.answer()
             count = len(self.delete_items(kind))
-            text = f"✔ Слов в списке: {count}" if kind == "w" else f"✔ Чатов в базе: {count}"
+            text = {"w": f"✔ Слов в списке: {count}", "s": f"✔ Подписчиков: {count}"}.get(
+                kind, f"✔ Чатов в базе: {count}")
             await self.edit_quietly(event, text, None)
             return
         if action == "all":
             count = len(self.delete_items(kind))
             await event.answer()
-            what = f"все слова ({count})" if kind == "w" else f"все чаты из базы ({count})"
+            what = {"w": f"все слова ({count})", "s": f"всех подписчиков ({count})"}.get(
+                kind, f"все чаты из базы ({count})")
             await self.edit_quietly(
                 event, f"Удалить {what}?",
                 [[Button.inline("Да, удалить все", f"{kind}:wipe".encode()),
@@ -1390,6 +1422,11 @@ class DeepSearchBot:
                 self.watch_words = []
                 await self.save_watch_words()
                 note = f"Удалены все слова ({count})."
+            elif kind == "s":
+                subscribers = self.storage.subscribers
+                for user_id in subscribers:
+                    self.storage.remove_subscriber(user_id)
+                note = f"Подписка отключена у всех ({len(subscribers)})."
             else:
                 note = f"База чатов очищена ({self.monitor.clear()})."
             await event.answer("Готово")
@@ -1409,6 +1446,8 @@ class DeepSearchBot:
             if kind == "w":
                 del self.watch_words[index]
                 await self.save_watch_words()
+            elif kind == "s":
+                self.storage.remove_subscriber(int(items[index][1]))
             else:
                 self.monitor.remove(index)
             await event.answer(f"Удалено: {short_label(label, 60)}")
@@ -1416,6 +1455,120 @@ class DeepSearchBot:
             await self.edit_quietly(event, *self.delete_page(kind, index // DELETE_PAGE, note))
             return
         await event.answer()
+
+    # ------------------------------------------------------- подписчики
+    async def announce_newcomer(self, event) -> None:
+        """Новый человек нажал /start — админу приходит кнопка «Подписать на слова»."""
+        user_id = event.sender_id
+        if not event.is_private or user_id in self.storage.subscribers or user_id in self.newcomers:
+            return
+        try:
+            sender = await event.get_sender()
+        except Exception:
+            sender = None
+        username = f"@{sender.username}" if getattr(sender, "username", None) else ""
+        full_name = " ".join(
+            part for part in (getattr(sender, "first_name", None), getattr(sender, "last_name", None)) if part
+        )
+        self.newcomers[user_id] = username or full_name or str(user_id)
+        who = " ".join(filter(None, [html_escape(full_name), html_escape(username)])) or "без имени"
+        await self.notify_admin(
+            f"🆕 <b>Новый человек нажал /start</b>\n👤 {who}\nID: <code>{user_id}</code>\n\n"
+            "Подписать его на уведомления по вашим словам? Ему будут приходить те же сообщения, что и вам.",
+            buttons=[[
+                Button.inline("✅ Подписать на слова", f"sub:add:{user_id}".encode()),
+                Button.inline("✖ Нет", f"sub:no:{user_id}".encode()),
+            ]],
+        )
+
+    async def subscribe(self, user_id: int, name: Optional[str] = None) -> Optional[str]:
+        """Подписывает человека. Возвращает имя или None, если бот не может ему писать."""
+        if name is None:
+            try:
+                entity = await self.bot.get_entity(user_id)
+            except (ValueError, TypeError, RPCError):
+                return None
+            if not isinstance(entity, User):
+                return None
+            name = fmt_user(entity)
+        new = self.storage.add_subscriber(user_id, name)
+        logger.info("Подписчик %s: %s", "добавлен" if new else "обновлён", user_id)
+        if new:
+            try:
+                await self.bot.send_message(
+                    user_id, "🔔 Вам включили уведомления: сюда будут приходить сообщения из групп "
+                    "со словами из списка.",
+                )
+            except (ValueError, RPCError) as error:
+                logger.warning("Не удалось написать подписчику %s: %r", user_id, error)
+        return name
+
+    async def on_newcomer_button(self, event, data: str) -> None:
+        _, action, user_text = data.split(":", 2)
+        user_id = int(user_text)
+        if action == "no":
+            await event.answer()
+            await self.edit_quietly(event, f"✖ ID <code>{user_id}</code> — без подписки.", None)
+            return
+        name = await self.subscribe(user_id, self.newcomers.get(user_id))
+        if name is None:
+            await event.answer("Бот не может ему писать — пусть нажмёт /start ещё раз.", alert=True)
+            return
+        await event.answer("Подписан")
+        await self.edit_quietly(
+            event,
+            f"✅ <b>{html_escape(name)}</b> (ID <code>{user_id}</code>) подписан: "
+            "ему приходят те же уведомления по словам, что и вам.\nОтключить — /subs",
+            None,
+        )
+
+    async def subscribe_from_text(self, event, text: str) -> None:
+        ids = [int(part) for part in re.findall(r"\d{5,}", text or "")]
+        if not ids:
+            await event.respond("Нужен числовой ID, например <code>/sub 8781358387</code>", parse_mode="html")
+            return
+        lines = []
+        for user_id in ids:
+            name = await self.subscribe(user_id)
+            if name is None:
+                lines.append(
+                    f"❌ <code>{user_id}</code> — бот не может ему писать. Пусть нажмёт /start у бота, "
+                    "и вам придёт кнопка «✅ Подписать на слова»."
+                )
+            else:
+                lines.append(f"✅ {html_escape(name)} (<code>{user_id}</code>) — подписан.")
+        await event.respond("\n".join(lines), parse_mode="html")
+
+    async def cmd_sub(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        parts = (event.message.text or "").split(maxsplit=1)
+        await self.subscribe_from_text(event, parts[1] if len(parts) > 1 else "")
+
+    async def cmd_subs(self, event: events.NewMessage.Event) -> None:
+        if not self.is_admin(event):
+            await self.deny(event)
+            return
+        text, buttons = self.delete_page("s", 0)
+        await event.respond(text, parse_mode="html", buttons=buttons)
+
+    async def send_alert(self, alert: str) -> None:
+        """Уведомление по слову: админу и всем подписчикам."""
+        await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)
+        for user_id, name in self.storage.subscribers.items():
+            if user_id == ADMIN_ID:
+                continue
+            try:
+                await self.bot.send_message(user_id, alert, parse_mode="html", link_preview=False)
+            except (UserIsBlockedError, InputUserDeactivatedError):
+                self.storage.remove_subscriber(user_id)
+                logger.warning("Подписчик %s заблокировал бота — подписка снята", user_id)
+                await self.notify_admin(
+                    f"👥 {html_escape(name)} (ID <code>{user_id}</code>) заблокировал бота — подписка снята."
+                )
+            except (ValueError, RPCError) as error:
+                logger.warning("Уведомление подписчику %s не доставлено: %r", user_id, error)
 
     async def cmd_bulk(self, event: events.NewMessage.Event) -> None:
         if not self.is_admin(event):
@@ -1761,8 +1914,13 @@ class DeepSearchBot:
         elif data == "mon:words":
             await event.answer()
             await self.show_words(event)
-        elif data.startswith(("w:", "c:")):
+        elif data.startswith(("w:", "c:", "s:")):
             await self.on_delete_button(event, data)
+        elif data == "mon:addsub":
+            await event.answer()
+            await self.ask_input(event, "sub")
+        elif data.startswith(("sub:add:", "sub:no:")):
+            await self.on_newcomer_button(event, data)
         elif data.startswith("acc:del:"):
             await self.delete_account_from_button(event, int(data.split(":")[2]))
         elif data == "login:cancel":
@@ -2083,7 +2241,7 @@ class DeepSearchBot:
             alert += f"\n\n<i>{html_escape(note)}</i>"
         if link:
             alert += f'\n\n<a href="{html_escape(link, quote=True)}">→ Перейти к сообщению</a>'
-        await self.bot.send_message(ADMIN_ID, alert, parse_mode="html", link_preview=False)
+        await self.send_alert(alert)
         return True
 
     # ------------------------------------------------------------ оформление

@@ -55,6 +55,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.bot.pending_input = {}
         self.bot.search_cooldowns = {}
         self.bot.recent_alerts = {}
+        self.bot.newcomers = {}
         self.bot.sense = SenseFilter(api_key="")
         self.bot.monitor = ChatMonitor(
             self.storage, lambda: self.bot.all_user_clients, self.bot.alert_message, lambda: self.bot.busy,

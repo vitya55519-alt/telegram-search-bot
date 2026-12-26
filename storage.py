@@ -109,6 +109,25 @@ class Storage:
             saved[str(key)] = max(saved.get(str(key), 0), value)
         self.save()
 
+    # ---------------------------------------------------------- подписчики
+    @property
+    def subscribers(self) -> dict[int, str]:
+        """Кому кроме админа приходят уведомления по словам: {ID: имя}."""
+        return {int(k): v for k, v in self.data.get("subscribers", {}).items()}
+
+    def add_subscriber(self, user_id: int, name: str) -> bool:
+        saved = self.data.setdefault("subscribers", {})
+        new = str(user_id) not in saved
+        saved[str(user_id)] = name
+        self.save()
+        return new
+
+    def remove_subscriber(self, user_id: int) -> bool:
+        if self.data.get("subscribers", {}).pop(str(user_id), None) is None:
+            return False
+        self.save()
+        return True
+
     # ------------------------------------------------------------ миграция
     @property
     def migrated(self) -> bool:
