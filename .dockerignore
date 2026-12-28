@@ -1,0 +1,9 @@
+.env
+.git
+.venv
+venv
+__pycache__
+*.pyc
+data
+*.session
+test_*.py
